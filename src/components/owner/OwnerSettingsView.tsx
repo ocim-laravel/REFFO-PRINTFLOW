@@ -10,6 +10,7 @@ import type {
   SupplyItem,
   TaxPriceMode,
   TaxSettings,
+  UiSettings,
 } from '../../types';
 import { apiFetch } from '../../lib/api';
 
@@ -20,6 +21,7 @@ interface OwnerSettingsViewProps {
   supplies: SupplyItem[];
   instansis: Instansi[];
   taxSettings?: TaxSettings;
+  uiSettings?: UiSettings;
   onRefreshBootstrap: () => Promise<void>;
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
@@ -62,6 +64,7 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({
   supplies,
   instansis,
   taxSettings,
+  uiSettings,
   onRefreshBootstrap,
   onNotify,
 }) => {
@@ -83,6 +86,12 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({
     updated_by: taxSettings?.updated_by ?? null,
   });
   const [savingTax, setSavingTax] = useState(false);
+  const [modalCloseOnBackdrop, setModalCloseOnBackdrop] = useState(uiSettings?.modal_close_on_backdrop ?? false);
+  const [savingUi, setSavingUi] = useState(false);
+
+  useEffect(() => {
+    setModalCloseOnBackdrop(uiSettings?.modal_close_on_backdrop ?? false);
+  }, [uiSettings?.modal_close_on_backdrop]);
 
   const [newMachine, setNewMachine] = useState({
     kode_mesin: '',
@@ -157,6 +166,23 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({
       onNotify('error', err instanceof Error ? err.message : 'Gagal menyimpan pengaturan pajak.');
     } finally {
       setSavingTax(false);
+    }
+  };
+
+  const handleSaveUi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingUi(true);
+    try {
+      await apiFetch('/api/owner/settings/ui', {
+        method: 'PUT',
+        body: JSON.stringify({ modal_close_on_backdrop: modalCloseOnBackdrop }),
+      });
+      await onRefreshBootstrap();
+      onNotify('success', 'Pengaturan tampilan berhasil disimpan.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal menyimpan pengaturan tampilan.');
+    } finally {
+      setSavingUi(false);
     }
   };
 
@@ -1070,6 +1096,24 @@ export const OwnerSettingsView: React.FC<OwnerSettingsViewProps> = ({
             </tbody>
           </table>
         </div>
+      </form>
+
+      {/* Pengaturan Tampilan */}
+      <form onSubmit={handleSaveUi} className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div>
+            <h2 className="font-display text-sm font-semibold text-slate-900">Pengaturan Tampilan</h2>
+            <p className="text-xs text-slate-500">Atur perilaku popup/modal untuk seluruh pengguna.</p>
+          </div>
+          <button type="submit" disabled={savingUi} className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer">
+            <Save className="h-3.5 w-3.5" />
+            {savingUi ? 'Menyimpan...' : 'Simpan Pengaturan Tampilan'}
+          </button>
+        </div>
+        <label className="flex items-center gap-3 text-sm text-slate-700">
+          <input type="checkbox" checked={modalCloseOnBackdrop} onChange={(e) => setModalCloseOnBackdrop(e.target.checked)} />
+          Tutup popup saat klik area luar popup
+        </label>
       </form>
 
       {/* Pengaturan Pajak Indonesia & Faktur */}

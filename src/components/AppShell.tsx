@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  LayoutDashboard,
   ClipboardList,
   CheckCircle2,
   Palette,
@@ -26,6 +27,7 @@ import type { User, UserRole } from '../types';
 import { ROLE_LABEL } from '../lib/format';
 
 export type NavKey =
+  | 'admin_dashboard'
   | 'admin_orders'
   | 'admin_reviews'
   | 'admin_shift'
@@ -68,7 +70,7 @@ interface AppShellProps {
   pageTitle: string;
   breadcrumbParent?: string;
   primaryAction?: React.ReactNode;
-  flash: { type: 'success' | 'error'; message: string } | null;
+  flash: { type: 'success' | 'error' | 'info'; message: string } | null;
   onDismissFlash: () => void;
   badges?: Partial<Record<NavKey, number>>;
   shiftAktif?: boolean;
@@ -79,7 +81,7 @@ interface AppShellProps {
 export function getDefaultNavForRole(role: UserRole): NavKey {
   switch (role) {
     case 'admin':
-      return 'admin_orders';
+      return 'admin_dashboard';
     case 'desainer':
       return 'desainer_queue';
     case 'operator_cetak':
@@ -116,6 +118,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     switch (user.role) {
       case 'admin':
         return [
+          { key: 'admin_dashboard', label: 'Dashboard Admin', icon: <LayoutDashboard className="h-4 w-4" /> },
           { key: 'admin_orders', label: 'Daftar Nota & Order', icon: <ClipboardList className="h-4 w-4" /> },
           { key: 'admin_reviews', label: 'Review Desain (ACC)', icon: <CheckCircle2 className="h-4 w-4" />, badge: badges.admin_reviews },
           {
@@ -339,7 +342,9 @@ export const AppShell: React.FC<AppShellProps> = ({
               className={`rounded-lg border px-4 py-3 flex items-center justify-between gap-4 text-sm ${
                 flash.type === 'success'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-900'
+                  : flash.type === 'info'
+                    ? 'border-blue-200 bg-blue-50 text-blue-900'
+                    : 'border-rose-200 bg-rose-50 text-rose-900'
               }`}
             >
               <span>{flash.message}</span>

@@ -42,6 +42,7 @@ export const AdvertisingView: React.FC<AdvertisingViewProps> = ({
   const handleAdvance = async (spk: AdvertisingSpk) => {
     const next = NEXT_STATUS[spk.status_lapangan];
     if (!next) return;
+    if (next === 'selesai' && !window.confirm(`Tandai SPK ${spk.no_nota} selesai terpasang?`)) return;
     setBusyId(spk.id);
     try {
       await apiFetch(`/api/advertising/spks/${spk.id}/status`, {
@@ -136,6 +137,12 @@ export const AdvertisingView: React.FC<AdvertisingViewProps> = ({
                       <p className="text-xs text-slate-600 font-mono">{spk.ukuran_konstruksi}</p>
                       {spk.catatan_teknis && (
                         <p className="text-xs text-slate-500 mt-0.5">{spk.catatan_teknis}</p>
+                      )}
+                      {(spk.foto_before || spk.foto_after) && (
+                        <div className="flex gap-2 mt-1 text-[11px]">
+                          {spk.foto_before && <a href={spk.foto_before} target="_blank" rel="noreferrer" className="text-blue-700 hover:underline">Foto Before</a>}
+                          {spk.foto_after && <a href={spk.foto_after} target="_blank" rel="noreferrer" className="text-blue-700 hover:underline">Foto After</a>}
+                        </div>
                       )}
                     </td>
                     <td data-label="Lokasi" className="px-4 py-3 text-slate-700">

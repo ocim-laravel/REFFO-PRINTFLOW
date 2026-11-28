@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import multer from 'multer';
+import { ZipArchive } from 'archiver';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   store,
@@ -12,6 +13,8 @@ import {
   computeUkuranKotor,
   STANDARD_ROLL_SPECS,
   buildDefaultWhatsappGatewayConfig,
+  buildDefaultDesignArchiveConfig,
+  buildDefaultUiSettings,
   INSENTIF_ROLES,
   INSENTIF_JENIS,
   type StoredUser,
@@ -191,6 +194,22 @@ function broadcastEvent(type: string, detail: Record<string, unknown> = {}) {
 
 function sanitizeUser(u: StoredUser): User {
   return { id: u.id, name: u.name, email: u.email, role: u.role, active: u.active !== false };
+}
+
+function canViewPricingRole(role: string | null | undefined): boolean {
+  return role === 'admin' || role === 'owner';
+}
+
+function maskOrderPricing<T extends Record<string, any>>(order: T, role: string | null | undefined): T {
+  if (canViewPricingRole(role)) return order;
+  const o = { ...order };
+  const moneyKeys = ['total_tagihan', 'jumlah_dp', 'sisa_tagihan', 'subtotal', 'biaya_desain', 'harga_satuan', 'diskon_nota_persen', 'diskon_nota_nominal', 'pajak_ppn_persen', 'pajak_pph23_persen', 'pajak_ppn_nominal', 'pajak_pph23_nominal', 'grand_total', 'dpp', 'biaya_produksi', 'nominal'];
+  for (const k of moneyKeys) {
+    if (k in o) (o as any)[k] = 0;
+  }
+  if (Array.isArray((o as any).items)) (o as any).items = (o as any).items.map((it: any) => maskOrderPricing(it, role));
+  if (Array.isArray((o as any).payments)) (o as any).payments = (o as any).payments.map((p: any) => ({ ...p, nominal: 0 }));
+  return o;
 }
 
 function extractToken(req: Request): string | null {
@@ -559,6 +578,83 @@ function hapusTiffLama(
     broadcastEvent('maintenance_updated');
   }
   return hasil;
+}
+
+function sanitizeArchivePart(value: string | null | undefined, fallback: string): string {
+  const cleaned = String(value ?? '')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/\s+/g, ' ')
+    .slice(0, 80)
+    .replace(/[. ]+$/g, '');
+  return cleaned || fallback;
+}
+
+function collectDesignArchiveFiles(db: DbState, cfg: { include_preview: boolean; include_tiff: boolean; include_master: boolean }) {
+  const files: Array<{ diskPath: string; zipPath: string; orderId: number }> = [];
+  const seen = new Set<string>();
+  for (const order of db.orders) {
+    const customer = db.customers.find((c) => c.id === order.customer_id);
+    const created = new Date(order.created_at);
+    const yyyyMm = Number.isNaN(created.getTime()) ? 'unknown-date' : created.toISOString().slice(0, 7);
+    const dd = Number.isNaN(created.getTime()) ? '00' : created.toISOString().slice(8, 10);
+    const cust = sanitizeArchivePart(customer?.nama_pelanggan ?? customer?.instansi ?? 'Pelanggan', 'Pelanggan');
+    const nota = sanitizeArchivePart(order.no_nota, `ORDER-${order.id}`);
+    const base = `${yyyyMm}/${dd}/${cust}/${nota}`;
+
+    const pushFile = (urlPath: string | null | undefined, label: string) => {
+      if (!urlPath) return;
+      const name = path.basename(String(urlPath));
+      if (!name || name.includes('..')) return;
+      const diskPath = path.join(UPLOADS_DIR, name);
+      if (!fs.existsSync(diskPath)) return;
+      const key = `${base}/${label}-${name}`.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      files.push({ diskPath, zipPath: `${base}/${sanitizeArchivePart(label, 'file')}-${name}`, orderId: order.id });
+    };
+
+    if (cfg.include_preview) {
+      for (const item of db.order_items.filter((i) => i.order_id === order.id)) pushFile(item.file_preview_acc, `preview-item-${item.id}`);
+    }
+    if (cfg.include_tiff) {
+      for (const item of db.order_items.filter((i) => i.order_id === order.id)) pushFile(item.file_cetak_tiff, `tiff-item-${item.id}`);
+    }
+    if (cfg.include_master) {
+      for (const item of db.order_items.filter((i) => i.order_id === order.id)) pushFile(item.file_master_arsip, `master-item-${item.id}`);
+      pushFile(order.file_master_arsip, 'master-nota');
+    }
+  }
+
+  return files;
+}
+
+async function writeDesignArchiveZip(targetPath: string, cfg: { include_preview: boolean; include_tiff: boolean; include_master: boolean }) {
+  const db = store.getState();
+  const files = collectDesignArchiveFiles(db, cfg);
+  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+  await new Promise<void>((resolve, reject) => {
+    const output = fs.createWriteStream(targetPath);
+    const archive = new ZipArchive({ zlib: { level: 9 } });
+    output.on('close', () => resolve());
+    output.on('error', reject);
+    archive.on('error', reject);
+    archive.pipe(output);
+    for (const f of files) archive.file(f.diskPath, { name: f.zipPath.replace(/\\/g, '/') });
+    void archive.finalize();
+  });
+  return { filesCount: files.length };
+}
+
+function pruneDesignArchives(dir: string, retention: number) {
+  if (!fs.existsSync(dir)) return;
+  const files = fs.readdirSync(dir)
+    .filter((f) => /^arsip-desain-.*\.zip$/i.test(f))
+    .map((f) => ({ f, p: path.join(dir, f), t: fs.statSync(path.join(dir, f)).mtimeMs }))
+    .sort((a, b) => b.t - a.t);
+  for (const old of files.slice(Math.max(1, retention))) {
+    try { fs.unlinkSync(old.p); } catch { /* ignore */ }
+  }
 }
 
 function clampPercent(value: unknown): number {
@@ -1219,6 +1315,7 @@ function buildApp() {
       demo_switch_enabled: demoSwitchEnabled(),
       shifts,
       tax_settings: db.tax_settings ?? buildDefaultTaxSettings(),
+      ui_settings: db.ui_settings ?? buildDefaultUiSettings(),
     });
   });
 
@@ -1275,9 +1372,92 @@ function buildApp() {
     });
   });
 
+  app.get('/api/admin/dashboard', requireAuth(['admin']), (_req, res) => {
+    const db = store.getState();
+    const now = Date.now();
+    const dayMs = 86_400_000;
+    const soon = now + 3 * dayMs;
+    const activeOrders = db.orders.filter(activeOrderRaw).map((o) => store.hydrateOrder(o));
+    const reviewAcc = activeOrders.filter((o) =>
+      o.items.some((i) => i.status_produksi === 'menunggu_acc' && !i.acc_admin_id),
+    );
+    const deadlineDekat = activeOrders.filter((o) => {
+      if (!o.deadline) return false;
+      if (store.isOrderSelesai(o)) return false;
+      const t = new Date(o.deadline).getTime();
+      return Number.isFinite(t) && t <= soon;
+    });
+    const jatuhTempo = activeOrders.filter((o) => {
+      if (!(o.sisa_tagihan > 0)) return false;
+      const jt = o.jatuh_tempo ? new Date(o.jatuh_tempo).getTime() : NaN;
+      return Number.isFinite(jt) && jt <= soon;
+    });
+    const siapDiambil = activeOrders.filter((o) => store.isOrderSiapDiambil(o));
+    const belumLunas = activeOrders.filter((o) => o.sisa_tagihan > 0);
+
+    const pickOrder = (o: ReturnType<typeof store.hydrateOrder>) => ({
+      id: o.id,
+      no_nota: o.no_nota,
+      nama_pelanggan: o.customer?.nama_pelanggan ?? '-',
+      instansi: o.customer?.instansi ?? 'Perorangan',
+      deadline: o.deadline ?? null,
+      jatuh_tempo: o.jatuh_tempo ?? null,
+      sisa_tagihan: o.sisa_tagihan,
+      total_tagihan: o.total_tagihan,
+      status_bayar: o.status_bayar,
+    });
+
+    res.json({
+      summary: {
+        review_acc: reviewAcc.length,
+        deadline_dekat: deadlineDekat.length,
+        jatuh_tempo: jatuhTempo.length,
+        siap_diambil: siapDiambil.length,
+        piutang_aktif: belumLunas.length,
+        total_aktif: activeOrders.length,
+      },
+      review_acc: reviewAcc.slice(0, 8).map(pickOrder),
+      deadline_dekat: deadlineDekat
+        .sort((a, b) => String(a.deadline ?? '').localeCompare(String(b.deadline ?? '')))
+        .slice(0, 8)
+        .map(pickOrder),
+      jatuh_tempo: jatuhTempo
+        .sort((a, b) => String(a.jatuh_tempo ?? '').localeCompare(String(b.jatuh_tempo ?? '')))
+        .slice(0, 8)
+        .map(pickOrder),
+      siap_diambil: siapDiambil.slice(0, 8).map(pickOrder),
+    });
+  });
+
   app.get('/api/settings/tax', requireAuth(), (_req, res) => {
     const db = store.getState();
     res.json({ tax_settings: db.tax_settings ?? buildDefaultTaxSettings() });
+  });
+
+  app.get('/api/settings/ui', requireAuth(), (_req, res) => {
+    const db = store.getState();
+    res.json({ ui_settings: db.ui_settings ?? buildDefaultUiSettings() });
+  });
+
+  app.put('/api/owner/settings/ui', requireAuth(['owner']), (req, res) => {
+    const user = getCurrentUser(req);
+    const db = store.getState();
+    const body = (req.body ?? {}) as Partial<{ modal_close_on_backdrop: boolean }>;
+    const current = db.ui_settings ?? buildDefaultUiSettings();
+    const next = {
+      ...current,
+      id: 1,
+      modal_close_on_backdrop:
+        body.modal_close_on_backdrop !== undefined
+          ? Boolean(body.modal_close_on_backdrop)
+          : current.modal_close_on_backdrop,
+      updated_at: new Date().toISOString(),
+      updated_by: user.id,
+    };
+    db.ui_settings = next;
+    auditRequest(req, 'ui_settings_update', 'settings', 1, `UI setting diperbarui: modal_close_on_backdrop=${next.modal_close_on_backdrop}.`);
+    store.persist();
+    res.json({ ui_settings: next });
   });
 
   app.put('/api/owner/settings/tax', requireAuth(['owner']), (req, res) => {
@@ -1560,17 +1740,8 @@ function buildApp() {
       return;
     }
     const order = store.hydrateOrder(raw);
-    if (user.role === 'advertising') {
-      res.json({
-        order: {
-          ...order,
-          total_tagihan: 0,
-          jumlah_dp: 0,
-          sisa_tagihan: 0,
-          payments: [],
-          items: order.items.map((i) => ({ ...i, harga_satuan_dipakai: 0, subtotal: 0 })),
-        },
-      });
+    if (!canViewPricingRole(user.role)) {
+      res.json({ order: maskOrderPricing(order, user.role) });
       return;
     }
     res.json({ order });
@@ -1978,6 +2149,7 @@ function buildApp() {
       res.status(422).json({ error: 'Tidak ada item yang sedang menunggu ACC Admin.' });
       return;
     }
+    const sumber = String((req.body as { sumber?: string }).sumber ?? 'admin').trim();
     const now = new Date().toISOString();
     for (const item of waitingItems) {
       item.acc_admin_id = admin.id;
@@ -1985,10 +2157,55 @@ function buildApp() {
       item.updated_at = now;
     }
     order.tanda_tangan_admin = admin.name;
+    if (sumber === 'whatsapp_manual') {
+      order.approval_status = 'disetujui';
+      order.approval_note = order.approval_note || 'ACC manual admin berdasarkan konfirmasi WhatsApp.';
+    }
     order.updated_at = now;
+    recordAudit(admin, 'design_approve', 'order', order.id, `ACC desain ${order.no_nota} (sumber: ${sumber})`, clientIp(req));
     store.persist();
     broadcastEvent('design_reviewed', { orderId });
     res.json({ order: store.hydrateOrder(order) });
+  });
+
+  app.post('/api/admin/design-reviews/:orderId/remind-acc', requireAuth(['admin']), (req, res) => {
+    const admin = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.orderId));
+    if (!order) { res.status(404).json({ error: 'Nota tidak ditemukan.' }); return; }
+    const customer = db.customers.find((c) => c.id === order.customer_id);
+    const noWa = normalizeWaNumber(customer?.no_wa ?? '');
+    if (!noWa) { res.status(422).json({ error: 'Nomor WhatsApp pelanggan tidak tersedia.' }); return; }
+    const token = String(order.approval_token ?? '').trim();
+    const link = token ? `${appBaseUrl()}/acc/${token}` : `${appBaseUrl()}/?nota=${order.no_nota}`;
+    const preview = db.order_items.find((i) => i.order_id === order.id && i.file_preview_acc)?.file_preview_acc ?? null;
+    const pesan = `Pengingat ACC desain Nota ${order.no_nota}. Mohon cek preview dan berikan persetujuan melalui tautan berikut.`;
+    const row = enqueueWa('preview_siap_acc', `remind_acc:${order.id}:${Date.now()}`, noWa, pesan, order.id, link, preview);
+    if (!row) { res.status(422).json({ error: 'Gagal membuat pengingat WA.' }); return; }
+    recordAudit(admin, 'design_remind_acc', 'order', order.id, `Kirim pengingat ACC WA ke ${noWa} untuk ${order.no_nota}`, clientIp(req));
+    store.persist();
+    void deliverWaOutbox();
+    res.json({ ok: true, outbox_id: row.id });
+  });
+
+  app.post('/api/orders/:id/send-whatsapp', requireAuth(['admin', 'owner']), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) { res.status(404).json({ error: 'Nota tidak ditemukan.' }); return; }
+    const customer = db.customers.find((c) => c.id === order.customer_id);
+    const noWa = normalizeWaNumber(customer?.no_wa ?? '');
+    if (!noWa) { res.status(422).json({ error: 'Nomor WhatsApp pelanggan tidak tersedia.' }); return; }
+    const body = (req.body ?? {}) as { pesan?: string };
+    const pesan = String(body.pesan ?? '').trim() || `Nota ${order.no_nota} dari Reffo PrintFlow. Total tagihan Rp ${Number(order.total_tagihan ?? 0).toLocaleString('id-ID')}.`;
+    const token = String(order.approval_token ?? '').trim();
+    const link = token ? `${appBaseUrl()}/acc/${token}` : `${appBaseUrl()}/?nota=${order.no_nota}`;
+    const row = enqueueWa('manual_kirim', `manual:${order.id}:${Date.now()}`, noWa, pesan, order.id, link, null);
+    if (!row) { res.status(422).json({ error: 'Gagal membuat pesan WhatsApp.' }); return; }
+    recordAudit(actor, 'order_send_whatsapp', 'order', order.id, `Kirim WA manual ke ${noWa} untuk ${order.no_nota}`, clientIp(req));
+    store.persist();
+    void deliverWaOutbox();
+    res.json({ ok: true, outbox_id: row.id });
   });
 
   app.post('/api/admin/design-reviews/:orderId/revise', requireAuth(['admin']), (req, res) => {
@@ -2176,6 +2393,15 @@ function buildApp() {
   });
 
   // --- ADMIN: VOID / REFUND & REORDER ---
+  const orderNeedsDesignCancelApproval = (orderId: number) => {
+    const db = store.getState();
+    const postAcc = new Set(['antrean_cetak', 'siap_tata', 'proses_cetak', 'cetak_ulang', 'gagal_cetak', 'antrean_finishing', 'proses_finishing', 'siap_diambil', 'selesai']);
+    return db.order_items.some((i) => i.order_id === orderId && (Boolean(i.acc_admin_id) || postAcc.has(i.status_produksi)));
+  };
+
+  const isItemDimensionLocked = (item: { status_produksi: string }) =>
+    ['proses_cetak', 'cetak_ulang', 'gagal_cetak', 'antrean_finishing', 'proses_finishing', 'siap_diambil', 'selesai'].includes(item.status_produksi);
+
   app.post('/api/orders/:id/void', requireAuth(['admin', 'owner']), (req, res) => {
     const actor = getCurrentUser(req);
     const db = store.getState();
@@ -2193,6 +2419,37 @@ function buildApp() {
       res.status(422).json({ error: 'Alasan pembatalan wajib diisi untuk audit.' });
       return;
     }
+
+    if (actor.role === 'admin' && orderNeedsDesignCancelApproval(order.id)) {
+      const existing = db.cancellation_requests.find((r) => r.order_id === order.id && r.status === 'diminta');
+      if (existing) {
+        res.status(409).json({ error: 'Permintaan pembatalan sudah diajukan dan menunggu persetujuan desainer.', request: existing });
+        return;
+      }
+      const nowReq = new Date().toISOString();
+      const reqRow = {
+        id: store.nextId('cancellation_requests'),
+        kind: 'cancel' as const,
+        order_id: order.id,
+        no_nota: order.no_nota,
+        requested_by: actor.id,
+        requested_by_name: actor.name,
+        reason: alasan,
+        status: 'diminta' as const,
+        reviewed_by: null,
+        reviewed_by_name: null,
+        review_note: null,
+        created_at: nowReq,
+        resolved_at: null,
+      };
+      db.cancellation_requests.push(reqRow);
+      recordAudit(actor, 'cancel_request_create', 'order', order.id, `Permintaan pembatalan ${order.no_nota}: ${alasan}`, clientIp(req));
+      store.persist();
+      broadcastEvent('cancellation_requested', { orderId: order.id, requestId: reqRow.id });
+      res.status(202).json({ status: 'menunggu_persetujuan_desainer', request: reqRow });
+      return;
+    }
+
     const sudahDibayar = round2(order.jumlah_dp);
     const now = new Date().toISOString();
     order.status_nota = 'batal';
@@ -2221,6 +2478,67 @@ function buildApp() {
     store.persist();
     broadcastEvent('order_voided', { orderId: order.id });
     res.json({ order: store.hydrateOrder(order), refund_nominal: sudahDibayar });
+  });
+
+  app.post('/api/orders/:id/request-edit', requireAuth(['admin', 'owner']), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) { res.status(404).json({ error: 'Nota tidak ditemukan.' }); return; }
+    if (order.status_nota === 'batal') { res.status(422).json({ error: 'Nota sudah dibatalkan.' }); return; }
+    if (!orderNeedsDesignCancelApproval(order.id)) {
+      res.status(422).json({ error: 'Order belum masuk tahap pasca-ACC desain. Edit dapat dilakukan langsung sesuai alur yang tersedia.' });
+      return;
+    }
+    const alasan = String((req.body as { alasan?: string }).alasan ?? '').trim();
+    if (!alasan) { res.status(422).json({ error: 'Alasan/perubahan yang diminta wajib diisi.' }); return; }
+    const existing = db.cancellation_requests.find((r) => r.order_id === order.id && r.status === 'diminta' && r.kind === 'edit');
+    if (existing) { res.status(409).json({ error: 'Permintaan edit sudah ada dan menunggu persetujuan desainer.', request: existing }); return; }
+    const now = new Date().toISOString();
+    const reqRow = {
+      id: store.nextId('cancellation_requests'),
+      kind: 'edit' as const,
+      order_id: order.id,
+      no_nota: order.no_nota,
+      requested_by: actor.id,
+      requested_by_name: actor.name,
+      reason: alasan,
+      status: 'diminta' as const,
+      reviewed_by: null,
+      reviewed_by_name: null,
+      review_note: null,
+      created_at: now,
+      resolved_at: null,
+    };
+    db.cancellation_requests.push(reqRow);
+    recordAudit(actor, 'edit_request_create', 'order', order.id, `Permintaan edit ${order.no_nota}: ${alasan}`, clientIp(req));
+    store.persist();
+    broadcastEvent('order_edit_requested', { orderId: order.id, requestId: reqRow.id });
+    res.status(202).json({ status: 'menunggu_persetujuan_desainer', request: reqRow });
+  });
+
+  app.post('/api/orders/:id/apply-edit', requireAuth(['admin', 'owner']), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) { res.status(404).json({ error: 'Nota tidak ditemukan.' }); return; }
+    if (order.status_nota === 'batal') { res.status(422).json({ error: 'Nota sudah dibatalkan.' }); return; }
+    const needsApproval = orderNeedsDesignCancelApproval(order.id);
+    const approved = [...db.cancellation_requests]
+      .reverse()
+      .find((r) => r.order_id === order.id && r.kind === 'edit' && r.status === 'disetujui');
+    if (needsApproval && !approved) { res.status(422).json({ error: 'Nota pasca-ACC desain butuh persetujuan edit desainer sebelum diterapkan.' }); return; }
+    const body = (req.body ?? {}) as { deadline?: string | null; catatan_desain?: string | null };
+    const now = new Date().toISOString();
+    if (body.deadline !== undefined) order.deadline = body.deadline ? String(body.deadline) : null;
+    if (body.catatan_desain !== undefined) order.catatan_desain = String(body.catatan_desain ?? '').trim() || null;
+    // Kunci dimensi/harga: endpoint ini tidak mengubah lebar/tinggi/qty/harga/diskon item.
+    order.updated_at = now;
+    if (approved) approved.review_note = [approved.review_note, `Applied by ${actor.name} at ${now}`].filter(Boolean).join(' | ');
+    recordAudit(actor, 'order_edit_apply', 'order', order.id, `Edit aman diterapkan pada ${order.no_nota}${needsApproval ? ' setelah persetujuan desainer' : ''}.`, clientIp(req));
+    store.persist();
+    broadcastEvent('order_updated', { orderId: order.id });
+    res.json({ order: store.hydrateOrder(order), request: approved ?? null });
   });
 
   app.post('/api/orders/:id/reorder', requireAuth(['admin']), (req, res) => {
@@ -2707,7 +3025,7 @@ function buildApp() {
       .filter((o) => activeOrderRaw(o))
       .filter((o) => o.items.some((i) => designStatuses.includes(i.status_produksi)))
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-    res.json({ orders });
+    res.json({ orders: orders.map((o) => maskOrderPricing(o, 'desainer')) });
   });
 
   app.post('/api/desainer/orders/:id/terima', requireAuth(['desainer']), (req, res) => {
@@ -2842,6 +3160,12 @@ function buildApp() {
     if (body.preflight_bleed_ok !== undefined) item.preflight_bleed_ok = parseBool(body.preflight_bleed_ok);
     if (body.preflight_catatan !== undefined) item.preflight_catatan = String(body.preflight_catatan ?? '').trim() || null;
 
+    if (!(item.preflight_dpi_ok === true && item.preflight_cmyk_ok === true && item.preflight_bleed_ok === true)) {
+      if (req.file) cleanupUploadedFiles([req.file]);
+      res.status(422).json({ error: 'Preflight wajib lolos: DPI, CMYK, dan bleed harus dicentang sebelum unggah TIFF.' });
+      return;
+    }
+
     item.file_cetak_tiff = tiffName;
     item.updated_at = new Date().toISOString();
     store.persist();
@@ -2915,6 +3239,11 @@ function buildApp() {
         bleed: body.preflight_bleed_ok !== undefined ? parseBool(body.preflight_bleed_ok) : undefined,
         catatan: body.preflight_catatan !== undefined ? (String(body.preflight_catatan ?? '').trim() || null) : undefined,
       };
+      if (!(preflight.dpi === true && preflight.cmyk === true && preflight.bleed === true)) {
+        cleanupUploadedFiles(files);
+        res.status(422).json({ error: 'Preflight wajib lolos: DPI, CMYK, dan bleed harus dicentang sebelum unggah TIFF massal.' });
+        return;
+      }
       for (const pair of resolution.mappings) {
         const file = fileByOriginal.get(pair.filename)!;
         const target = orderItems.find((i) => i.id === pair.itemId)!;
@@ -3044,6 +3373,196 @@ function buildApp() {
     return { totalMl: round2(rincian.reduce((sum, r) => sum + r.jumlah_ml, 0)), rincian, peringatan };
   };
 
+  // --- DESIGNER: CANCELLATION REQUESTS (A4) ---
+  app.get('/api/desainer/cancellation-requests', requireAuth(['desainer', 'admin', 'owner']), (_req, res) => {
+    const db = store.getState();
+    const rows = [...db.cancellation_requests]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 100);
+    res.json({ requests: rows });
+  });
+
+  app.post('/api/desainer/cancellation-requests/:id/approve', requireAuth(['desainer']), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const row = db.cancellation_requests.find((r) => r.id === Number(req.params.id));
+    if (!row) { res.status(404).json({ error: 'Permintaan tidak ditemukan.' }); return; }
+    if (row.status !== 'diminta') { res.status(422).json({ error: 'Permintaan sudah diproses.' }); return; }
+    const order = db.orders.find((o) => o.id === row.order_id);
+    if (!order) { res.status(404).json({ error: 'Nota tidak ditemukan.' }); return; }
+    const note = String((req.body as { review_note?: string }).review_note ?? '').trim();
+    const now = new Date().toISOString();
+
+    if (row.kind === 'edit') {
+      row.status = 'disetujui';
+      row.reviewed_by = actor.id;
+      row.reviewed_by_name = actor.name;
+      row.review_note = note || null;
+      row.resolved_at = now;
+      recordAudit(actor, 'edit_request_approve', 'order', order.id, `Permintaan edit ${order.no_nota} disetujui desainer. ${note}`, clientIp(req));
+      store.persist();
+      broadcastEvent('order_edit_approved', { orderId: order.id, requestId: row.id });
+      res.json({ request: row, order: store.hydrateOrder(order) });
+      return;
+    }
+
+    if (order.status_nota === 'batal') { res.status(422).json({ error: 'Nota sudah batal.' }); return; }
+    const sudahDibayar = round2(order.jumlah_dp);
+    order.status_nota = 'batal';
+    order.alasan_batal = row.reason;
+    order.updated_at = now;
+    if (sudahDibayar > 0) {
+      order.catatan_pengecualian = `VOID/REFUND: ${row.reason}. Dana diterima Rp ${sudahDibayar.toLocaleString('id-ID')} wajib direfund.`;
+    }
+    let cancelledItems = 0;
+    for (const item of db.order_items) {
+      if (item.order_id === order.id && item.status_produksi !== 'selesai' && item.status_produksi !== 'dibatalkan') {
+        item.status_produksi = 'dibatalkan';
+        item.updated_at = now;
+        cancelledItems += 1;
+      }
+    }
+    row.status = 'disetujui';
+    row.reviewed_by = actor.id;
+    row.reviewed_by_name = actor.name;
+    row.review_note = note || null;
+    row.resolved_at = now;
+    recordAudit(actor, 'cancel_request_approve', 'order', order.id, `Pembatalan ${order.no_nota} disetujui desainer. Alasan: ${row.reason}. Item dibatalkan: ${cancelledItems}`, clientIp(req));
+    store.persist();
+    broadcastEvent('order_voided', { orderId: order.id });
+    res.json({ order: store.hydrateOrder(order), request: row, refund_nominal: sudahDibayar });
+  });
+
+  app.post('/api/desainer/cancellation-requests/:id/reject', requireAuth(['desainer']), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const row = db.cancellation_requests.find((r) => r.id === Number(req.params.id));
+    if (!row) { res.status(404).json({ error: 'Permintaan pembatalan tidak ditemukan.' }); return; }
+    if (row.status !== 'diminta') { res.status(422).json({ error: 'Permintaan pembatalan sudah diproses.' }); return; }
+    const note = String((req.body as { review_note?: string }).review_note ?? '').trim();
+    row.status = 'ditolak';
+    row.reviewed_by = actor.id;
+    row.reviewed_by_name = actor.name;
+    row.review_note = note || null;
+    row.resolved_at = new Date().toISOString();
+    recordAudit(actor, 'cancel_request_reject', 'order', row.order_id, `Pembatalan ${row.no_nota} ditolak desainer. ${note}`, clientIp(req));
+    store.persist();
+    broadcastEvent('cancellation_rejected', { orderId: row.order_id, requestId: row.id });
+    res.json({ request: row });
+  });
+
+  app.get('/api/desainer/export/material-tinta', requireAuth(['desainer', 'owner', 'admin']), (req, res) => {
+    const db = store.getState();
+    const type = String(req.query.type ?? 'tinta');
+    const dari = req.query.dari ? String(req.query.dari) : null;
+    const sampai = req.query.sampai ? String(req.query.sampai) : null;
+    const inRange = (iso: string) => (!dari || iso.slice(0, 10) >= dari) && (!sampai || iso.slice(0, 10) <= sampai);
+    let csv = '';
+    let filename = `reffo-${type}.csv`;
+    if (type === 'tinta') {
+      const rows = (db.pemakaian_tinta ?? []).filter((r: any) => inRange(r.created_at));
+      csv = toCsv(['Tanggal', 'Order Item ID', 'Grup ID', 'Warna', 'Jumlah (ml)', 'Luas Cetak (m2)'], rows.map((r: any) => [r.created_at, r.order_item_id, r.grup_id ?? '', r.warna, r.jumlah_ml, r.luas_cetak_m2]));
+      filename = `reffo-pemakaian-tinta-${dari ?? 'awal'}-${sampai ?? 'akhir'}.csv`;
+    } else {
+      const rows = (db.material_logs ?? []).filter((r: any) => inRange(r.created_at));
+      csv = toCsv(['Tanggal', 'Order ID', 'Item ID', 'Roll ID', 'Bahan', 'Panjang (m)', 'Lebar (m)', 'Luas Netto (m2)', 'WOS Finishing (m2)', 'WOS Potong (m2)', 'Gagal Cetak (m2)', 'Catatan'], rows.map((r: any) => [r.created_at, r.order_id ?? '', r.order_item_id ?? '', r.roll_id ?? '', r.nama_bahan ?? '', r.panjang_pakai_m ?? '', r.lebar_pakai_m ?? '', r.luas_netto_m2 ?? '', r.wos_finishing_m2 ?? '', r.wos_potong_m2 ?? '', r.gagal_cetak_m2 ?? '', r.catatan ?? '']));
+      filename = `reffo-material-${dari ?? 'awal'}-${sampai ?? 'akhir'}.csv`;
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
+  });
+
+  // --- DESIGN ARCHIVE (DESAINER ONLY) ---
+  const getDesignArchiveConfig = () => {
+    const db = store.getState();
+    if (!db.design_archive_config) {
+      db.design_archive_config = buildDefaultDesignArchiveConfig();
+      store.persist();
+    }
+    return db.design_archive_config;
+  };
+
+  app.get('/api/desainer/archive/config', requireAuth(['desainer']), (_req, res) => {
+    res.json({ config: getDesignArchiveConfig() });
+  });
+
+  app.put('/api/desainer/archive/config', requireAuth(['desainer']), (req, res) => {
+    const user = getCurrentUser(req);
+    const cfg = getDesignArchiveConfig();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.enabled !== undefined) cfg.enabled = Boolean(body.enabled);
+    if (body.server_dir !== undefined) cfg.server_dir = String(body.server_dir ?? '').trim();
+    if (body.schedule_hour !== undefined) cfg.schedule_hour = Math.min(23, Math.max(0, Math.floor(Number(body.schedule_hour))));
+    if (body.retention_count !== undefined) cfg.retention_count = Math.min(365, Math.max(1, Math.floor(Number(body.retention_count))));
+    if (body.include_preview !== undefined) cfg.include_preview = Boolean(body.include_preview);
+    if (body.include_tiff !== undefined) cfg.include_tiff = Boolean(body.include_tiff);
+    if (body.include_master !== undefined) cfg.include_master = Boolean(body.include_master);
+    if (!cfg.server_dir) {
+      res.status(422).json({ error: 'Folder backup server wajib diisi.' });
+      return;
+    }
+    if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) {
+      res.status(422).json({ error: 'Pilih minimal satu jenis file desain untuk diarsipkan.' });
+      return;
+    }
+    cfg.updated_at = new Date().toISOString();
+    cfg.updated_by = user.id;
+    auditRequest(req, 'design_archive_config_update', 'design_archive_config', 1, 'Pengaturan arsip desain diperbarui.');
+    store.persist();
+    res.json({ config: cfg });
+  });
+
+  app.post('/api/desainer/archive/download', requireAuth(['desainer']), async (_req, res) => {
+    const cfg = getDesignArchiveConfig();
+    if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) {
+      res.status(422).json({ error: 'Pilih minimal satu jenis file desain untuk diarsipkan.' });
+      return;
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+    const filename = `arsip-desain-${stamp}.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    const archive = new ZipArchive({ zlib: { level: 9 } });
+    archive.on('error', (err: Error) => {
+      console.error('[design-archive] download error', err);
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    archive.pipe(res);
+    const files = collectDesignArchiveFiles(store.getState(), cfg);
+    for (const f of files) archive.file(f.diskPath, { name: f.zipPath.replace(/\\/g, '/') });
+    auditRequest(_req, 'design_archive_download', 'design_archive_config', 1, `Arsip desain diunduh (${files.length} file).`);
+    store.persist();
+    await archive.finalize();
+  });
+
+  app.post('/api/desainer/archive/run', requireAuth(['desainer']), async (req, res) => {
+    const cfg = getDesignArchiveConfig();
+    if (!cfg.server_dir) {
+      res.status(422).json({ error: 'Folder backup server wajib diisi.' });
+      return;
+    }
+    if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) {
+      res.status(422).json({ error: 'Pilih minimal satu jenis file desain untuk diarsipkan.' });
+      return;
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+    const target = path.join(cfg.server_dir, `arsip-desain-${stamp}.zip`);
+    try {
+      const result = await writeDesignArchiveZip(target, cfg);
+      pruneDesignArchives(cfg.server_dir, cfg.retention_count || 30);
+      cfg.last_run_at = new Date().toISOString();
+      cfg.last_file = target;
+      cfg.updated_at = cfg.last_run_at;
+      auditRequest(req, 'design_archive_run', 'design_archive_config', 1, `Arsip desain disimpan ke ${target} (${result.filesCount} file).`);
+      store.persist();
+      res.json({ ok: true, file: target, files_count: result.filesCount, config: cfg });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membuat arsip desain.' });
+    }
+  });
+
   // --- OPERATOR CETAK WORKFLOW ---
   app.get('/api/operator/queue', requireAuth(['operator_cetak']), (_req, res) => {
     const db = store.getState();
@@ -3057,7 +3576,7 @@ function buildApp() {
         const order = db.orders.find((o) => o.id === i.order_id);
         const customer = order ? db.customers.find((c) => c.id === order.customer_id) : null;
         return {
-          ...store.hydrateItem(i),
+          ...maskOrderPricing(store.hydrateItem(i) as any, 'operator_cetak'),
           no_nota: order?.no_nota ?? '-',
           instansi: customer?.instansi ?? 'Perorangan',
           nama_pelanggan: customer?.nama_pelanggan ?? '-',
@@ -3110,6 +3629,48 @@ function buildApp() {
     store.persist();
     broadcastEvent('production_updated', { orderId: item.order_id });
     res.json({ item: store.hydrateItem(item) });
+  });
+
+  app.post('/api/operator/items/:id/mark-tiff-downloaded', requireAuth(['operator_cetak']), (req, res) => {
+    const operator = getCurrentUser(req);
+    const db = store.getState();
+    const item = db.order_items.find((i) => i.id === parsePositiveId(req.params.id));
+    if (!item) { res.status(404).json({ error: 'Item tidak ditemukan.' }); return; }
+    const now = new Date().toISOString();
+    item.tiff_downloaded_at = now;
+    item.updated_at = now;
+    store.persist();
+    auditRequest(req, 'operator_tiff_downloaded', 'order_item', item.id, `${operator.name} mengunduh TIFF ${item.nama_item ?? ''}.`);
+    res.json({ item: store.hydrateItem(item) });
+  });
+
+  app.post('/api/operator/download-tiff-zip', requireAuth(['operator_cetak']), async (req, res) => {
+    const db = store.getState();
+    const ids = Array.isArray((req.body as { item_ids?: unknown })?.item_ids)
+      ? ((req.body as { item_ids: unknown[] }).item_ids.map((v) => Number(v)).filter((n) => Number.isFinite(n)))
+      : [];
+    if (ids.length === 0) { res.status(400).json({ error: 'Pilih minimal 1 item.' }); return; }
+    const items = db.order_items.filter((i) => ids.includes(i.id) && i.file_cetak_tiff);
+    if (items.length === 0) { res.status(404).json({ error: 'Tidak ada file TIFF untuk diunduh.' }); return; }
+    const archiverModule = await import('archiver');
+    const archiver = (archiverModule as { default?: (...args: any[]) => any }).default ?? (archiverModule as any);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="tiff-selected.zip"');
+    const archive = archiver('zip', { zlib: { level: 9 } });
+    archive.on('error', (err: unknown) => { console.error(err); res.status(500).end(); });
+    archive.pipe(res);
+    const uploadsDir = path.resolve(process.cwd(), 'uploads');
+    for (const it of items) {
+      const rel = String(it.file_cetak_tiff).replace(/^\/+uploads\/+/, '');
+      const resolved = path.resolve(uploadsDir, path.basename(rel));
+      if (resolved.startsWith(uploadsDir + path.sep)) {
+        try {
+          const fs = await import('node:fs');
+          if (fs.existsSync(resolved)) archive.file(resolved, { name: path.basename(resolved) });
+        } catch { /* skip */ }
+      }
+    }
+    await archive.finalize();
   });
 
   app.post('/api/operator/items/:id/siap-tata', requireAuth(['operator_cetak']), (req, res) => {
@@ -3855,6 +4416,10 @@ function buildApp() {
       res.status(422).json({ error: 'Panjang bahan rusak wajib lebih dari 0 meter.' });
       return;
     }
+    if (!String(alasan ?? '').trim()) {
+      res.status(422).json({ error: 'Catatan/alasan gagal cetak wajib diisi.' });
+      return;
+    }
     if (roll.panjang_sisa_m + 0.001 < panjangRusak) {
       res.status(422).json({ error: 'Panjang rusak melebihi sisa roll aktif.' });
       return;
@@ -4042,7 +4607,7 @@ function buildApp() {
         const order = db.orders.find((o) => o.id === i.order_id);
         const customer = order ? db.customers.find((c) => c.id === order.customer_id) : null;
         return {
-          ...store.hydrateItem(i),
+          ...maskOrderPricing(store.hydrateItem(i) as any, 'finishing'),
           no_nota: order?.no_nota ?? '-',
           instansi: customer?.instansi ?? 'Perorangan',
           nama_pelanggan: customer?.nama_pelanggan ?? '-',
@@ -4342,15 +4907,8 @@ function buildApp() {
           (o.customer?.nama_pelanggan ?? '').toLowerCase().includes(q),
       );
     }
-    if (user.role === 'advertising') {
-      orders = orders.map((o) => ({
-        ...o,
-        total_tagihan: 0,
-        jumlah_dp: 0,
-        sisa_tagihan: 0,
-        payments: [],
-        items: o.items.map((i) => ({ ...i, harga_satuan_dipakai: 0, subtotal: 0 })),
-      }));
+    if (!canViewPricingRole(user.role)) {
+      orders = orders.map((o) => maskOrderPricing(o, user.role));
     }
     res.json({ orders });
   });
@@ -4459,15 +5017,8 @@ function buildApp() {
       );
     }
 
-    if (actor.role === 'advertising') {
-      orders = orders.map((o) => ({
-        ...o,
-        total_tagihan: 0,
-        jumlah_dp: 0,
-        sisa_tagihan: 0,
-        payments: [],
-        items: o.items.map((i) => ({ ...i, harga_satuan_dipakai: 0, subtotal: 0 })),
-      }));
+    if (!canViewPricingRole(actor.role)) {
+      orders = orders.map((o) => maskOrderPricing(o, actor.role));
     }
     res.json({ orders });
   });
@@ -6495,9 +7046,37 @@ function buildApp() {
       console.error('[scheduler] maintenance gagal:', err instanceof Error ? err.message : err);
     }
   };
+  const runDesignArchiveSchedule = async () => {
+    try {
+      const cfg = getDesignArchiveConfig();
+      if (!cfg.enabled || !cfg.server_dir) return;
+      if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) return;
+      const now = new Date();
+      const today = now.toISOString().slice(0, 10);
+      if (cfg.last_run_at && cfg.last_run_at.slice(0, 10) === today) return;
+      if (now.getHours() < Math.min(23, Math.max(0, Number(cfg.schedule_hour ?? 23)))) return;
+      const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 16);
+      const target = path.join(cfg.server_dir, `arsip-desain-${stamp}.zip`);
+      const result = await writeDesignArchiveZip(target, cfg);
+      pruneDesignArchives(cfg.server_dir, cfg.retention_count || 30);
+      cfg.last_run_at = now.toISOString();
+      cfg.last_file = target;
+      cfg.updated_at = cfg.last_run_at;
+      recordAudit(null, 'design_archive_scheduled', 'design_archive_config', 1, `Arsip desain terjadwal disimpan ke ${target} (${result.filesCount} file).`);
+      store.persist();
+      console.log(`[scheduler] design archive: ${target} (${result.filesCount} file)`);
+    } catch (err) {
+      console.error('[scheduler] design archive gagal:', err instanceof Error ? err.message : err);
+    }
+  };
+
   if (process.env.NODE_ENV !== 'test') {
     runScheduledMaintenance();
-    const maintenanceTimer = setInterval(runScheduledMaintenance, 60 * 60 * 1000);
+    void runDesignArchiveSchedule();
+    const maintenanceTimer = setInterval(() => {
+      runScheduledMaintenance();
+      void runDesignArchiveSchedule();
+    }, 60 * 60 * 1000);
     maintenanceTimer.unref();
   }
 

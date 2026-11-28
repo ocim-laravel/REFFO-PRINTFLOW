@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Eye, Search } from 'lucide-react';
 import type { Order, UserRole } from '../../types';
 import { formatTanggalSingkat, formatRupiah, statusBadgeStyle, STATUS_BAYAR_LABEL } from '../../lib/format';
+import { canViewPricing } from '../../lib/access';
 
 interface RiwayatViewProps {
   orders: Order[];
@@ -17,7 +18,7 @@ export const RiwayatView: React.FC<RiwayatViewProps> = ({
   onInspectOrder,
 }) => {
   const [query, setQuery] = useState('');
-  const isAdvertising = role === 'advertising';
+  const showPricing = canViewPricing(role);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -65,8 +66,8 @@ export const RiwayatView: React.FC<RiwayatViewProps> = ({
               <th className="text-left px-4 py-3">No. Nota</th>
               <th className="text-left px-4 py-3">Pelanggan / Instansi</th>
               <th className="text-left px-4 py-3">Tanggal</th>
-              {!isAdvertising && <th className="text-right px-4 py-3">Nilai Nota</th>}
-              {!isAdvertising && <th className="text-left px-4 py-3">Pembayaran</th>}
+              {showPricing && <th className="text-right px-4 py-3">Nilai Nota</th>}
+              {showPricing && <th className="text-left px-4 py-3">Pembayaran</th>}
               <th className="text-right px-4 py-3">Detail</th>
             </tr>
           </thead>
@@ -83,7 +84,7 @@ export const RiwayatView: React.FC<RiwayatViewProps> = ({
                 <td data-label="Tanggal" className="px-4 py-3 text-slate-600">
                   {formatTanggalSingkat(order.updated_at)}
                 </td>
-                {!isAdvertising && (
+                {showPricing && (
                   <td
                     data-label="Nilai Nota"
                     className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-slate-900"
@@ -91,7 +92,7 @@ export const RiwayatView: React.FC<RiwayatViewProps> = ({
                     {formatRupiah(order.total_tagihan)}
                   </td>
                 )}
-                {!isAdvertising && (
+                {showPricing && (
                   <td data-label="Pembayaran" className="px-4 py-3">
                     <span
                       className={`inline-block rounded-md border px-2 py-0.5 text-xs font-medium ${statusBadgeStyle(

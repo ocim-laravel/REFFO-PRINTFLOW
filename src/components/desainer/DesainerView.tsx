@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Play, Upload, FileCheck, CheckCircle2, Paperclip, Eye } from 'lucide-react';
-import type { Order } from '../../types';
+import React, { useEffect, useState } from 'react';
+import { Play, Upload, FileCheck, CheckCircle2, Paperclip, Eye, Download, FolderArchive, Save, History } from 'lucide-react';
+import type { DesignArchiveConfig, Order } from '../../types';
 import {
   STATUS_DESAIN_LABEL,
   STATUS_PRODUKSI_LABEL,
@@ -9,7 +9,7 @@ import {
   formatTanggal,
   statusBadgeStyle,
 } from '../../lib/format';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, downloadAuthorized } from '../../lib/api';
 
 interface DesainerViewProps {
   orders: Order[];
@@ -42,6 +42,97 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
   const [preflightCmykOk, setPreflightCmykOk] = useState(false);
   const [preflightBleedOk, setPreflightBleedOk] = useState(false);
   const [preflightCatatan, setPreflightCatatan] = useState('');
+  const [archiveCfg, setArchiveCfg] = useState<DesignArchiveConfig | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState<string | null>(null);
+  const [cancelRequests, setCancelRequests] = useState<Array<{ id: number; kind?: 'cancel' | 'edit'; order_id: number; no_nota: string; requested_by_name: string; reason: string; status: string; created_at: string }>>([]);
+  const [historyOrder, setHistoryOrder] = useState<Order | null>(null);
+
+  const loadCancelRequests = async () => {
+    try {
+      const r = await apiFetch<{ requests: typeof cancelRequests }>('/api/desainer/cancellation-requests');
+      setCancelRequests(r.requests.filter((x) => x.status === 'diminta'));
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => {
+    void apiFetch<{ config: DesignArchiveConfig }>('/api/desainer/archive/config')
+      .then((r) => setArchiveCfg(r.config))
+      .catch(() => {});
+    void loadCancelRequests();
+  }, []);
+
+  const saveArchiveConfig = async () => {
+    if (!archiveCfg) return;
+    setArchiveBusy('save');
+    try {
+      const r = await apiFetch<{ config: DesignArchiveConfig }>('/api/desainer/archive/config', {
+        method: 'PUT',
+        body: JSON.stringify(archiveCfg),
+      });
+      setArchiveCfg(r.config);
+      onNotify('success', 'Pengaturan arsip desain disimpan.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal menyimpan pengaturan arsip.');
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const runArchiveNow = async () => {
+    setArchiveBusy('run');
+    try {
+      const r = await apiFetch<{ file: string; files_count: number; config: DesignArchiveConfig }>('/api/desainer/archive/run', { method: 'POST' });
+      setArchiveCfg(r.config);
+      onNotify('success', `Arsip disimpan: ${r.file} (${r.files_count} file).`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal membuat arsip desain.');
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const reviewCancel = async (id: number, action: 'approve' | 'reject') => {
+    const reqRow = cancelRequests.find((r) => r.id === id);
+    const isEdit = reqRow?.kind === 'edit';
+    const note = window.prompt(action === 'approve' ? `Catatan persetujuan ${isEdit ? 'edit' : 'pembatalan'} (opsional):` : 'Alasan penolakan (opsional):') ?? '';
+    try {
+      await apiFetch(`/api/desainer/cancellation-requests/${id}/${action}`, { method: 'POST', body: JSON.stringify({ review_note: note }) });
+      onNotify('success', action === 'approve'
+        ? (isEdit ? 'Permintaan edit disetujui.' : 'Pembatalan disetujui. Nota dibatalkan.')
+        : (isEdit ? 'Permintaan edit ditolak.' : 'Permintaan pembatalan ditolak.'));
+      await loadCancelRequests();
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal memproses permintaan.');
+    }
+  };
+
+  const downloadArchive = async () => {
+    setArchiveBusy('download');
+    try {
+      const token = sessionStorage.getItem('reffo_auth_token') ?? '';
+      const res = await fetch('/api/desainer/archive/download', { method: 'POST', headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) {
+        const text = await res.text();
+        let msg = text;
+        try { msg = (JSON.parse(text) as { error?: string }).error || msg; } catch { /* ignore */ }
+        throw new Error(msg || 'Gagal mengunduh arsip desain.');
+      }
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      const cd = res.headers.get('content-disposition') ?? '';
+      const m = cd.match(/filename="?([^";]+)"?/i);
+      a.href = URL.createObjectURL(blob);
+      a.download = m?.[1] ?? 'arsip-desain.zip';
+      a.click();
+      URL.revokeObjectURL(a.href);
+      onNotify('success', 'Arsip desain ZIP berhasil diunduh.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal mengunduh arsip desain.');
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
 
   const handleTerimaJob = async (order: Order) => {
     setBusyKey(`terima-${order.id}`);
@@ -201,6 +292,71 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
     }
   };
 
+  const archivePanel = (
+    <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <FolderArchive className="h-5 w-5 text-slate-700" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Arsip File Desain</h3>
+            <p className="text-xs text-slate-500">ZIP berisi TIFF siap cetak, master, dan preview ACC. Tanpa nota/laporan/DB.</p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => void downloadAuthorized('/api/desainer/export/material-tinta?type=tinta', 'reffo-pemakaian-tinta.csv')} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
+            <Download className="h-3.5 w-3.5" />Export Tinta CSV
+          </button>
+          <button type="button" onClick={() => void downloadAuthorized('/api/desainer/export/material-tinta?type=material', 'reffo-material.csv')} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
+            <Download className="h-3.5 w-3.5" />Export Material CSV
+          </button>
+          <button type="button" disabled={archiveBusy !== null} onClick={() => void downloadArchive()} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer">
+            <Download className="h-3.5 w-3.5" />{archiveBusy === 'download' ? 'Mengunduh...' : 'Download Arsip ZIP'}
+          </button>
+          <button type="button" disabled={archiveBusy !== null} onClick={() => void runArchiveNow()} className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer">
+            <FolderArchive className="h-3.5 w-3.5" />{archiveBusy === 'run' ? 'Menyimpan...' : 'Simpan ke Folder Server'}
+          </button>
+        </div>
+      </div>
+
+      {archiveCfg ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <label className="flex items-center gap-2 text-slate-700">
+            <input type="checkbox" checked={archiveCfg.enabled} onChange={(e) => setArchiveCfg({ ...archiveCfg, enabled: e.target.checked })} />
+            Aktifkan arsip terjadwal
+          </label>
+          <label className="block text-slate-700">
+            <span className="font-medium">Jam terjadwal (0-23)</span>
+            <input type="number" min={0} max={23} value={archiveCfg.schedule_hour} onChange={(e) => setArchiveCfg({ ...archiveCfg, schedule_hour: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" />
+          </label>
+          <label className="block text-slate-700 md:col-span-2">
+            <span className="font-medium">Folder backup server/PC app</span>
+            <input type="text" value={archiveCfg.server_dir} onChange={(e) => setArchiveCfg({ ...archiveCfg, server_dir: e.target.value })} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono" placeholder="D:\ReffoBackups\Desain" />
+          </label>
+          <label className="block text-slate-700">
+            <span className="font-medium">Retensi (jumlah ZIP)</span>
+            <input type="number" min={1} max={365} value={archiveCfg.retention_count} onChange={(e) => setArchiveCfg({ ...archiveCfg, retention_count: Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" />
+          </label>
+          <div className="flex flex-wrap items-end gap-4 text-slate-700">
+            <label className="flex items-center gap-2"><input type="checkbox" checked={archiveCfg.include_tiff} onChange={(e) => setArchiveCfg({ ...archiveCfg, include_tiff: e.target.checked })} />TIFF siap cetak</label>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={archiveCfg.include_master} onChange={(e) => setArchiveCfg({ ...archiveCfg, include_master: e.target.checked })} />Master editable</label>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={archiveCfg.include_preview} onChange={(e) => setArchiveCfg({ ...archiveCfg, include_preview: e.target.checked })} />Preview ACC</label>
+          </div>
+          <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+            <p className="text-[11px] text-slate-500">
+              Terakhir: {archiveCfg.last_run_at ? formatTanggal(archiveCfg.last_run_at) : 'belum pernah'}
+              {archiveCfg.last_file ? ` · ${archiveCfg.last_file}` : ''}
+            </p>
+            <button type="button" disabled={archiveBusy !== null} onClick={() => void saveArchiveConfig()} className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer">
+              <Save className="h-3.5 w-3.5" />{archiveBusy === 'save' ? 'Menyimpan...' : 'Simpan Pengaturan'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-slate-500">Memuat pengaturan arsip...</p>
+      )}
+    </div>
+  );
+
   if (loading) {
     return (
       <div className="space-y-4">
@@ -211,19 +367,38 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
     );
   }
 
-  if (orders.length === 0) {
-    return (
-      <div className="bg-white rounded-xl border border-slate-200 p-10 text-center">
-        <p className="text-sm font-semibold text-slate-800">Antrean desain saat ini kosong</p>
-        <p className="mt-1 text-xs text-slate-500">
-          Nota baru dari Admin akan langsung muncul di papan antrean ini.
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-5">
+      {cancelRequests.length > 0 && (
+        <div className="bg-amber-50 rounded-xl border border-amber-200 p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-amber-900">Permintaan Persetujuan Desainer (Batal/Edit)</h3>
+          <div className="space-y-2">
+            {cancelRequests.map((r) => {
+              const isEdit = r.kind === 'edit';
+              return (
+                <div key={r.id} className="rounded-lg border border-amber-200 bg-white p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-slate-700">
+                    <p className="font-semibold text-slate-900 font-mono">{r.no_nota} <span className={`ml-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${isEdit ? 'bg-blue-100 text-blue-800' : 'bg-rose-100 text-rose-800'}`}>{isEdit ? 'EDIT' : 'BATAL'}</span></p>
+                    <p>Diminta oleh: {r.requested_by_name}</p>
+                    <p>Alasan: {r.reason}</p>
+                  </div>
+                  <div className="flex gap-2 shrink-0">
+                    <button type="button" onClick={() => void reviewCancel(r.id, 'reject')} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">Tolak</button>
+                    <button type="button" onClick={() => void reviewCancel(r.id, 'approve')} className={`rounded-lg px-3 py-1.5 text-xs font-semibold text-white cursor-pointer ${isEdit ? 'bg-blue-700 hover:bg-blue-800' : 'bg-rose-600 hover:bg-rose-700'}`}>{isEdit ? 'Setujui Edit' : 'Setujui Batal'}</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {archivePanel}
+      {orders.length === 0 ? (
+        <div className="bg-white rounded-xl border border-slate-200 p-10 text-center">
+          <p className="text-sm font-semibold text-slate-800">Antrean desain saat ini kosong</p>
+          <p className="mt-1 text-xs text-slate-500">Nota baru dari Admin akan langsung muncul di papan antrean ini.</p>
+        </div>
+      ) : null}
       {orders.map((order) => {
         const progres = computeProgresDesainNota(order);
         const diterima = Boolean(order.designer_id || order.waktu_terima_desain);
@@ -287,6 +462,9 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
                     Upload Preview (JPG/PNG)
                   </button>
                 )}
+                <button type="button" onClick={() => setHistoryOrder(order)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer">
+                  <History className="h-3.5 w-3.5" /> Riwayat ACC/Revisi
+                </button>
                 {order.items.some((i) => Boolean(i.acc_admin_id) && !i.file_cetak_tiff) && (
                   <button
                     type="button"
@@ -435,13 +613,14 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
                           </span>
                         ) : item.acc_admin_id ? (
                           <div className="inline-flex items-center gap-2">
-                            <label className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 cursor-pointer whitespace-nowrap">
+                            <label className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${preflightDpiOk && preflightCmykOk && preflightBleedOk ? 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100 cursor-pointer' : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'}`} title={preflightDpiOk && preflightCmykOk && preflightBleedOk ? 'Unggah TIFF' : 'Lengkapi checklist preflight terlebih dahulu'}>
                               <Upload className="h-3.5 w-3.5" />
                               Unggah .TIFF
                               <input
                                 type="file"
                                 accept=".tif,.tiff,image/tiff"
                                 className="hidden"
+                                disabled={!(preflightDpiOk && preflightCmykOk && preflightBleedOk)}
                                 onChange={(e) => {
                                   const f = e.target.files?.[0] ?? null;
                                   if (f) handleUploadTiff(item.id, f, f.name);
@@ -450,12 +629,12 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
                             </label>
                             <button
                               type="button"
-                              disabled={busyKey === `tiff-${item.id}`}
+                              disabled={busyKey === `tiff-${item.id}` || !(preflightDpiOk && preflightCmykOk && preflightBleedOk)}
                               onClick={() =>
                                 handleUploadTiff(item.id, null, `${order.no_nota}-item-${item.id}.tif`)
                               }
-                              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                              title="Simpan referensi file TIFF lokal workshop"
+                              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                              title="Simpan referensi file TIFF lokal workshop (preflight wajib lolos)"
                             >
                               Tandai Siap TIFF
                             </button>
@@ -673,13 +852,45 @@ export const DesainerView: React.FC<DesainerViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={bulkTiffFiles.length === 0 || busyKey !== null}
+                disabled={bulkTiffFiles.length === 0 || busyKey !== null || !(preflightDpiOk && preflightCmykOk && preflightBleedOk)}
                 className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                title={!(preflightDpiOk && preflightCmykOk && preflightBleedOk) ? 'Lengkapi checklist preflight terlebih dahulu' : undefined}
               >
                 Unggah Semua TIFF ({bulkTiffFiles.length})
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {historyOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) setHistoryOrder(null); }}>
+          <div className="w-full max-w-2xl bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50">
+              <div>
+                <h3 className="font-semibold text-slate-900">Riwayat ACC / Revisi</h3>
+                <p className="text-xs text-slate-500 font-mono">{historyOrder.no_nota}</p>
+              </div>
+              <button type="button" onClick={() => setHistoryOrder(null)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer">Tutup</button>
+            </div>
+            <div className="p-5 space-y-4 max-h-[70vh] overflow-y-auto text-xs">
+              <div className="rounded-lg border border-slate-200 p-3">
+                <p className="font-semibold text-slate-900 mb-1">Status ACC</p>
+                <p>Admin ACC: {historyOrder.tanda_tangan_admin || '-'}</p>
+                <p>Self-ACC pelanggan: {historyOrder.approval_status || 'menunggu'}{historyOrder.approval_note ? ` — ${historyOrder.approval_note}` : ''}</p>
+              </div>
+              <div className="space-y-2">
+                <p className="font-semibold text-slate-900">Riwayat Revisi</p>
+                {historyOrder.design_revisions.length === 0 ? <p className="text-slate-500">Belum ada revisi.</p> : historyOrder.design_revisions.map((r) => (
+                  <div key={r.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <p className="font-medium text-slate-900">Revisi #{r.revisi_ke} · {r.status_revisi}</p>
+                    <p className="text-slate-700 mt-1">{r.catatan_revisi}</p>
+                    <p className="text-slate-500 mt-1">{formatTanggal(r.created_at)}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

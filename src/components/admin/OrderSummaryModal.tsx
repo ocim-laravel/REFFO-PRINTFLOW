@@ -27,6 +27,8 @@ import {
   formatTanggal,
   statusBadgeStyle,
 } from '../../lib/format';
+import { canViewPricing } from '../../lib/access';
+import { useUiSettings } from '../shared/UiSettingsContext';
 import { apiFetch } from '../../lib/api';
 
 interface OrderSummaryModalProps {
@@ -34,7 +36,7 @@ interface OrderSummaryModalProps {
   role: UserRole;
   onClose: () => void;
   onUpdated: (order: Order) => void;
-  onNotify: (type: 'success' | 'error', message: string) => void;
+  onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
@@ -44,6 +46,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
   onUpdated,
   onNotify,
 }) => {
+  const ui = useUiSettings();
   const [showPaymentForm, setShowPaymentForm] = useState(false);
   const [nominalBayar, setNominalBayar] = useState('');
   const [metodeBayar, setMetodeBayar] = useState<PaymentMethod>('Transfer');
@@ -83,12 +86,19 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
     }
   }, [order]);
 
+  useEffect(() => {
+    if (!order) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [order, onClose]);
+
   if (!order) return null;
 
-  const isNonBilling = role === 'advertising';
+  const showPricing = canViewPricing(role);
   const isVoid = order.status_nota === 'batal';
-  const canVoid = (role === 'admin' || role === 'owner') && !isNonBilling && !isVoid;
-  const canReorder = role === 'admin' && !isNonBilling;
+  const canVoid = (role === 'admin' || role === 'owner') && !isVoid;
+  const canReorder = role === 'admin';
   const canRecordPayment =
     role === 'admin' && !isVoid && (order.status_bayar !== 'lunas' || !order.bukti_pelunasan);
   const approvalUrl = order.approval_token
@@ -115,22 +125,76 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
     }
     setActing('void');
     try {
-      const res = await apiFetch<{ order: Order; refund_nominal: number }>(
+      const res = await apiFetch<{ order?: Order; refund_nominal?: number; status?: string; request?: { id: number } }>(
         `/api/orders/${order.id}/void`,
         {
           method: 'POST',
           body: JSON.stringify({ alasan_batal: alasan.trim() }),
         },
       );
-      onUpdated(res.order);
+      if (res.status === 'menunggu_persetujuan_desainer') {
+        onNotify('info', `Permintaan pembatalan ${order.no_nota} dikirim ke desainer untuk persetujuan.`);
+        return;
+      }
+      if (res.order) onUpdated(res.order);
       onNotify(
         'success',
-        res.refund_nominal > 0
-          ? `Nota ${order.no_nota} dibatalkan. Wajib refund ${formatRupiah(res.refund_nominal)} ke pelanggan.`
+        (res.refund_nominal ?? 0) > 0
+          ? `Nota ${order.no_nota} dibatalkan. Wajib refund ${formatRupiah(res.refund_nominal ?? 0)} ke pelanggan.`
           : `Nota ${order.no_nota} berhasil dibatalkan.`,
       );
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Gagal membatalkan nota.');
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const handleRequestEdit = async () => {
+    const alasan = window.prompt(`Ajukan permintaan edit untuk ${order.no_nota}?\n\nJelaskan perubahan yang dibutuhkan (wajib):`);
+    if (alasan === null) return;
+    if (!alasan.trim()) { onNotify('error', 'Alasan/perubahan wajib diisi.'); return; }
+    setActing('void');
+    try {
+      await apiFetch(`/api/orders/${order.id}/request-edit`, { method: 'POST', body: JSON.stringify({ alasan: alasan.trim() }) });
+      onNotify('info', `Permintaan edit ${order.no_nota} dikirim ke desainer untuk persetujuan.`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal mengajukan permintaan edit.');
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const handleSendWhatsApp = async () => {
+    setActing('void');
+    try {
+      const res = await apiFetch<{ ok: boolean; outbox_id: number }>(`/api/orders/${order.id}/send-whatsapp`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      onNotify('success', `Pesan WhatsApp untuk ${order.no_nota} dimasukkan ke antrean (ID ${res.outbox_id}).`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal mengirim WhatsApp.');
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const handleApplyApprovedEdit = async () => {
+    const deadline = window.prompt(`Terapkan edit aman untuk ${order.no_nota} (butuh persetujuan edit desainer).\nDeadline (YYYY-MM-DD, kosongkan jika tidak ubah):`, order.deadline ? order.deadline.slice(0,10) : '');
+    if (deadline === null) return;
+    const catatanDesain = window.prompt('Catatan desain (kosongkan jika tidak ubah):', order.catatan_desain ?? '');
+    if (catatanDesain === null) return;
+    setActing('void');
+    try {
+      const res = await apiFetch<{ order: Order }>(`/api/orders/${order.id}/apply-edit`, {
+        method: 'POST',
+        body: JSON.stringify({ deadline: deadline.trim() || undefined, catatan_desain: catatanDesain }),
+      });
+      onUpdated(res.order);
+      onNotify('success', `Edit aman diterapkan pada ${order.no_nota}.`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal menerapkan edit.');
     } finally {
       setActing(null);
     }
@@ -216,7 +280,10 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/60 p-4 overflow-y-auto">
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/60 p-4 overflow-y-auto"
+      onMouseDown={(e) => { if (ui.modal_close_on_backdrop && e.target === e.currentTarget) onClose(); }}
+    >
       <div className="print-sheet bg-white rounded-xl border border-slate-200 w-full max-w-4xl my-6 overflow-hidden">
         {/* Header Bar */}
         <div className="no-print px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
@@ -229,7 +296,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {!isNonBilling && (
+            {showPricing && (
               <>
                 <button
                   type="button"
@@ -272,15 +339,41 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
               </button>
             )}
             {canVoid && (
-              <button
-                type="button"
-                onClick={handleVoid}
-                disabled={acting !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
-              >
-                <Ban className="h-3.5 w-3.5" />
-                {acting === 'void' ? 'Membatalkan...' : 'Void / Batalkan'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleRequestEdit}
+                  disabled={acting !== null}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  Ajukan Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendWhatsApp}
+                  disabled={acting !== null}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  Kirim WA
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyApprovedEdit}
+                  disabled={acting !== null}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  Terapkan Edit Aman
+                </button>
+                <button
+                  type="button"
+                  onClick={handleVoid}
+                  disabled={acting !== null}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+                >
+                  <Ban className="h-3.5 w-3.5" />
+                  {acting === 'void' ? 'Memproses...' : 'Void / Batalkan'}
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -446,11 +539,11 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
               <p className="mt-1 font-semibold text-slate-900">{order.customer?.nama_pelanggan ?? '-'}</p>
               <p className="text-xs text-slate-600">
                 {order.customer?.instansi ?? 'Perorangan'}
-                {!isNonBilling && order.customer?.kategori
+                {showPricing && order.customer?.kategori
                   ? ` · Tier ${KATEGORI_PELANGGAN_LABEL[order.customer.kategori]}`
                   : ''}
               </p>
-              {!isNonBilling && <p className="text-xs font-mono text-slate-500 mt-0.5">{order.customer?.no_wa}</p>}
+              {showPricing && <p className="text-xs font-mono text-slate-500 mt-0.5">{order.customer?.no_wa}</p>}
             </div>
 
             <div>
@@ -468,7 +561,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
               )}
             </div>
 
-            {!isNonBilling && (
+            {showPricing && (
               <div className="sm:text-right">
                 <p className="text-xs font-medium text-slate-500">Status Pembayaran</p>
                 <div className="mt-1 flex sm:justify-end">
@@ -540,7 +633,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
                     <th className="text-left px-4 py-2.5">Item &amp; Produk</th>
                     <th className="text-left px-4 py-2.5">Ukuran / Finishing</th>
                     <th className="text-right px-4 py-2.5">Qty</th>
-                    {!isNonBilling && <th className="text-right px-4 py-2.5">Subtotal</th>}
+                    {showPricing && <th className="text-right px-4 py-2.5">Subtotal</th>}
                     <th className="text-left px-4 py-2.5">Status Produksi</th>
                   </tr>
                 </thead>
@@ -563,7 +656,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
                       <td data-label="Qty" className="px-4 py-3 text-right font-mono tabular-nums text-slate-900">
                         {item.qty}
                       </td>
-                      {!isNonBilling && (
+                      {showPricing && (
                         <td
                           data-label="Subtotal"
                           className="px-4 py-3 text-right font-mono tabular-nums font-medium text-slate-900"
@@ -588,7 +681,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
           </div>
 
           {/* Payment History Ledger (Billing Roles Only) */}
-          {!isNonBilling && (order.payments?.length ?? 0) > 0 && (
+          {showPricing && (order.payments?.length ?? 0) > 0 && (
             <div>
               <h3 className="text-sm font-semibold text-slate-900 mb-2">
                 Riwayat Pembayaran &amp; Termin
@@ -711,7 +804,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
                 </div>
               )}
 
-              {!isNonBilling && order.approval_token && (
+              {showPricing && order.approval_token && (
                 <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900">
                     <Link2 className="h-3.5 w-3.5" />

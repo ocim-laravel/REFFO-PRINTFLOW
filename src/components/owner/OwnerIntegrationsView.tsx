@@ -38,6 +38,7 @@ interface PajakReklameResponse {
 
 const EVENT_LABEL: Record<WhatsAppEvent, string> = {
   nota_dibuat: 'Nota dibuat',
+  manual_kirim: 'Kirim WA manual',
   preview_siap_acc: 'Preview siap ACC',
   siap_diambil: 'Siap diambil',
   piutang_jatuh_tempo: 'Pengingat jatuh tempo',

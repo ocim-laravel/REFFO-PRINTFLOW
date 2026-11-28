@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import mysql, { type Pool, type PoolConnection, type RowDataPacket } from 'mysql2/promise';
-import type { InsentifRate, TaxPriceMode, TaxSettings, WhatsAppGatewayConfig } from '../src/types.ts';
+import type { DesignArchiveConfig, InsentifRate, TaxPriceMode, TaxSettings, UiSettings, WhatsAppGatewayConfig } from '../src/types.ts';
 import type { DatabaseState } from './store.ts';
 
 /** Tabel yang disinkronkan per baris (CRUD), bukan snapshot penuh. */
@@ -36,8 +36,11 @@ export type SyncTable =
   | 'supplier_payments'
   | 'whatsapp_outbox'
   | 'whatsapp_gateway_config'
+  | 'design_archive_config'
+  | 'ui_settings'
   | 'tax_settings'
   | 'insentif_rates'
+  | 'cancellation_requests'
   | 'audit_logs';
 
 /** Urutan parent -> child untuk insert/update; delete memakai urutan terbalik. */
@@ -72,8 +75,11 @@ export const SYNC_TABLES: SyncTable[] = [
   'supplier_payments',
   'whatsapp_outbox',
   'whatsapp_gateway_config',
+  'design_archive_config',
+  'ui_settings',
   'tax_settings',
   'insentif_rates',
+  'cancellation_requests',
   'audit_logs',
 ];
 
@@ -229,6 +235,7 @@ export class MySqlAdapter {
       { table: 'order_items', column: 'klik_per_lembar', ddl: 'INT NOT NULL DEFAULT 1' },
       { table: 'order_items', column: 'ukuran_lembar', ddl: 'VARCHAR(80) NULL' },
       { table: 'order_items', column: 'ditata_at', ddl: 'VARCHAR(40) NULL' },
+  { table: 'order_items', column: 'tiff_downloaded_at', ddl: 'VARCHAR(40) NULL' },
       { table: 'order_items', column: 'qty_tercetak', ddl: 'INT NOT NULL DEFAULT 0' },
       { table: 'order_items', column: 'acc_pelanggan_at', ddl: 'VARCHAR(40) NULL' },
       { table: 'order_items', column: 'acc_pelanggan_nama', ddl: 'VARCHAR(150) NULL' },
@@ -364,6 +371,32 @@ export class MySqlAdapter {
         )`,
       },
       {
+        name: 'design_archive_config',
+        ddl: `CREATE TABLE IF NOT EXISTS \`design_archive_config\` (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          enabled TINYINT(1) NOT NULL DEFAULT 0,
+          server_dir VARCHAR(500) NOT NULL DEFAULT '',
+          schedule_hour INT NOT NULL DEFAULT 23,
+          retention_count INT NOT NULL DEFAULT 30,
+          include_preview TINYINT(1) NOT NULL DEFAULT 1,
+          include_tiff TINYINT(1) NOT NULL DEFAULT 1,
+          include_master TINYINT(1) NOT NULL DEFAULT 1,
+          last_run_at VARCHAR(40) NULL,
+          last_file VARCHAR(1000) NULL,
+          updated_at VARCHAR(40) NULL,
+          updated_by INT NULL
+        )`,
+      },
+      {
+        name: 'ui_settings',
+        ddl: `CREATE TABLE IF NOT EXISTS \`ui_settings\` (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          modal_close_on_backdrop TINYINT(1) NOT NULL DEFAULT 0,
+          updated_at VARCHAR(40) NULL,
+          updated_by INT NULL
+        )`,
+      },
+      {
         name: 'tax_settings',
         ddl: `CREATE TABLE IF NOT EXISTS \`tax_settings\` (
           id INT AUTO_INCREMENT PRIMARY KEY,
@@ -462,6 +495,25 @@ export class MySqlAdapter {
           FOREIGN KEY (tinta_warna_id) REFERENCES tinta_warna(id)
         )`,
       },
+      {
+        name: 'cancellation_requests',
+        ddl: `CREATE TABLE IF NOT EXISTS \`cancellation_requests\` (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          kind VARCHAR(20) NOT NULL DEFAULT 'cancel',
+          order_id INT NOT NULL,
+          no_nota VARCHAR(60) NOT NULL,
+          requested_by INT NOT NULL,
+          requested_by_name VARCHAR(120) NOT NULL,
+          reason TEXT NOT NULL,
+          status ENUM('diminta','disetujui','ditolak','dibatalkan') NOT NULL DEFAULT 'diminta',
+          reviewed_by INT NULL,
+          reviewed_by_name VARCHAR(120) NULL,
+          review_note TEXT NULL,
+          created_at VARCHAR(40) NOT NULL,
+          resolved_at VARCHAR(40) NULL,
+          FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
+        )`,
+      },
     ];
     for (const table of tables) {
       await this.pool.query(table.ddl);
@@ -476,6 +528,8 @@ export class MySqlAdapter {
       { table: 'material_logs', name: 'idx_material_logs_created', columns: 'created_at' },
       { table: 'design_revisions', name: 'idx_design_revisions_order', columns: 'order_id' },
       { table: 'audit_logs', name: 'idx_audit_logs_created', columns: 'created_at' },
+      { table: 'cancellation_requests', name: 'idx_cancel_req_status', columns: 'status, created_at' },
+      { table: 'cancellation_requests', name: 'idx_cancel_req_order', columns: 'order_id' },
       { table: 'order_items', name: 'idx_order_items_machine', columns: 'machine_id, status_produksi' },
       { table: 'order_items', name: 'idx_order_items_operator', columns: 'operator_id' },
       { table: 'supply_usages', name: 'idx_supply_usages_created', columns: 'created_at' },
@@ -495,6 +549,12 @@ export class MySqlAdapter {
         await this.pool.query(`CREATE INDEX \`${idx.name}\` ON \`${idx.table}\` (${idx.columns})`);
       }
     }
+    try {
+      const [cols] = await this.pool.query<RowDataPacket[]>(`SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME='cancellation_requests' AND COLUMN_NAME='kind'`);
+      if (Number(cols[0]?.cnt ?? 0) === 0) {
+        await this.pool.query("ALTER TABLE `cancellation_requests` ADD COLUMN `kind` VARCHAR(20) NOT NULL DEFAULT 'cancel' AFTER `id`");
+      }
+    } catch { /* ignore */ }
   }
 
   public async withTransaction<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
@@ -639,6 +699,16 @@ export class MySqlAdapter {
           ? [state.whatsapp_gateway_config as unknown as Record<string, unknown>]
           : [];
       }
+      if (table === 'design_archive_config') {
+        return state.design_archive_config
+          ? [state.design_archive_config as unknown as Record<string, unknown>]
+          : [];
+      }
+      if (table === 'ui_settings') {
+        return state.ui_settings
+          ? [state.ui_settings as unknown as Record<string, unknown>]
+          : [];
+      }
       if (table === 'tax_settings') {
         return state.tax_settings
           ? [state.tax_settings as unknown as Record<string, unknown>]
@@ -654,6 +724,16 @@ export class MySqlAdapter {
       if (table === 'whatsapp_gateway_config') {
         return previous.whatsapp_gateway_config
           ? [previous.whatsapp_gateway_config as unknown as Record<string, unknown>]
+          : [];
+      }
+      if (table === 'design_archive_config') {
+        return previous.design_archive_config
+          ? [previous.design_archive_config as unknown as Record<string, unknown>]
+          : [];
+      }
+      if (table === 'ui_settings') {
+        return previous.ui_settings
+          ? [previous.ui_settings as unknown as Record<string, unknown>]
           : [];
       }
       if (table === 'tax_settings') {
@@ -740,12 +820,15 @@ export class MySqlAdapter {
     const [operational_expenses] = await this.pool.query<RowDataPacket[]>('SELECT * FROM operational_expenses ORDER BY id');
     const [shifts] = await this.pool.query<RowDataPacket[]>('SELECT * FROM shifts ORDER BY id');
     const [audit_logs] = await this.pool.query<RowDataPacket[]>('SELECT * FROM audit_logs ORDER BY id');
+    const [cancellation_requests] = await this.pool.query<RowDataPacket[]>('SELECT * FROM cancellation_requests ORDER BY id');
     const [suppliers] = await this.pool.query<RowDataPacket[]>('SELECT * FROM suppliers ORDER BY id');
     const [purchase_orders] = await this.pool.query<RowDataPacket[]>('SELECT * FROM purchase_orders ORDER BY id');
     const [goods_receipts] = await this.pool.query<RowDataPacket[]>('SELECT * FROM goods_receipts ORDER BY id');
     const [supplier_payments] = await this.pool.query<RowDataPacket[]>('SELECT * FROM supplier_payments ORDER BY id');
     const [whatsapp_outbox] = await this.pool.query<RowDataPacket[]>('SELECT * FROM whatsapp_outbox ORDER BY id');
     const [whatsapp_gateway_config] = await this.pool.query<RowDataPacket[]>('SELECT * FROM whatsapp_gateway_config ORDER BY id LIMIT 1');
+    const [design_archive_config] = await this.pool.query<RowDataPacket[]>('SELECT * FROM design_archive_config ORDER BY id LIMIT 1');
+    const [ui_settings] = await this.pool.query<RowDataPacket[]>('SELECT * FROM ui_settings ORDER BY id LIMIT 1');
     const [tax_settings] = await this.pool.query<RowDataPacket[]>('SELECT * FROM tax_settings ORDER BY id LIMIT 1');
     const [insentif_rates] = await this.pool.query<RowDataPacket[]>('SELECT * FROM insentif_rates ORDER BY id');
 
@@ -942,6 +1025,7 @@ export class MySqlAdapter {
         selisih: Number(s.selisih),
       })) as DatabaseState['shifts'],
       audit_logs: audit_logs as DatabaseState['audit_logs'],
+      cancellation_requests: cancellation_requests.map((r: any) => ({ ...r, kind: r.kind === 'edit' ? 'edit' : 'cancel' })) as DatabaseState['cancellation_requests'],
       suppliers: suppliers.map((s) => ({
         ...s,
         aktif: Number(s.aktif ?? 1) === 1,
@@ -980,6 +1064,30 @@ export class MySqlAdapter {
             updated_at: whatsapp_gateway_config[0].updated_at ?? null,
             updated_by: num(whatsapp_gateway_config[0].updated_by),
           } as WhatsAppGatewayConfig)
+        : null,
+      design_archive_config: design_archive_config[0]
+        ? ({
+            id: Number(design_archive_config[0].id) || 1,
+            enabled: Number(design_archive_config[0].enabled ?? 0) === 1,
+            server_dir: String(design_archive_config[0].server_dir ?? ''),
+            schedule_hour: Number(design_archive_config[0].schedule_hour ?? 23),
+            retention_count: Number(design_archive_config[0].retention_count ?? 30),
+            include_preview: Number(design_archive_config[0].include_preview ?? 1) === 1,
+            include_tiff: Number(design_archive_config[0].include_tiff ?? 1) === 1,
+            include_master: Number(design_archive_config[0].include_master ?? 1) === 1,
+            last_run_at: design_archive_config[0].last_run_at ?? null,
+            last_file: design_archive_config[0].last_file ?? null,
+            updated_at: design_archive_config[0].updated_at ?? null,
+            updated_by: num(design_archive_config[0].updated_by),
+          } as DesignArchiveConfig)
+        : null,
+      ui_settings: ui_settings[0]
+        ? ({
+            id: Number(ui_settings[0].id) || 1,
+            modal_close_on_backdrop: Number(ui_settings[0].modal_close_on_backdrop ?? 0) === 1,
+            updated_at: ui_settings[0].updated_at ?? null,
+            updated_by: num(ui_settings[0].updated_by),
+          } as UiSettings)
         : null,
       tax_settings: tax_settings[0]
         ? ({
@@ -1029,6 +1137,7 @@ export class MySqlAdapter {
         supplier_payments: maxId(supplier_payments),
         whatsapp_outbox: maxId(whatsapp_outbox),
         audit_logs: maxId(audit_logs),
+        cancellation_requests: maxId(cancellation_requests),
         insentif_rates: maxId(insentif_rates),
       },
     };
@@ -1057,6 +1166,7 @@ export class MySqlAdapter {
         'purchase_orders',
         'suppliers',
         'audit_logs',
+        'cancellation_requests',
         'shifts',
         'operational_expenses',
         'material_logs',
@@ -1484,6 +1594,35 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 
           ],
         );
       }
+      if (state.design_archive_config) {
+        const d = state.design_archive_config;
+        await conn.query(
+          `INSERT INTO design_archive_config (id, enabled, server_dir, schedule_hour, retention_count, include_preview, include_tiff, include_master, last_run_at, last_file, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            d.id || 1,
+            d.enabled ? 1 : 0,
+            d.server_dir ?? '',
+            d.schedule_hour ?? 23,
+            d.retention_count ?? 30,
+            d.include_preview ? 1 : 0,
+            d.include_tiff ? 1 : 0,
+            d.include_master ? 1 : 0,
+            d.last_run_at ?? null,
+            d.last_file ?? null,
+            d.updated_at ?? null,
+            d.updated_by ?? null,
+          ],
+        );
+      }
+      if (state.ui_settings) {
+        const u = state.ui_settings;
+        await conn.query(
+          `INSERT INTO ui_settings (id, modal_close_on_backdrop, updated_at, updated_by)
+           VALUES (?, ?, ?, ?)`,
+          [u.id || 1, u.modal_close_on_backdrop ? 1 : 0, u.updated_at ?? null, u.updated_by ?? null],
+        );
+      }
       if (state.tax_settings) {
         const t = state.tax_settings;
         await conn.query(
@@ -1520,6 +1659,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 
           `INSERT INTO audit_logs (id, user_id, user_name, role, action, entity, entity_id, detail, ip, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [log.id, log.user_id, log.user_name, log.role, log.action, log.entity, log.entity_id, log.detail, log.ip, log.created_at],
+        );
+      }
+      for (const r of state.cancellation_requests ?? []) {
+        await conn.query(
+          `INSERT INTO cancellation_requests (id, kind, order_id, no_nota, requested_by, requested_by_name, reason, status, reviewed_by, reviewed_by_name, review_note, created_at, resolved_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [r.id, r.kind ?? 'cancel', r.order_id, r.no_nota, r.requested_by, r.requested_by_name, r.reason, r.status, r.reviewed_by ?? null, r.reviewed_by_name ?? null, r.review_note ?? null, r.created_at, r.resolved_at ?? null],
         );
       }
 

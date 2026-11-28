@@ -13,6 +13,7 @@ import {
 import type {
   AdvertisingSpk,
   AuditLog,
+  CancellationRequest,
   CetakGrup,
   CetakGrupItem,
   Customer,
@@ -50,6 +51,8 @@ import type {
   TintaWarna,
   User,
   WhatsAppGatewayConfig,
+  DesignArchiveConfig,
+  UiSettings,
   WhatsappOutbox,
 } from '../src/types.ts';
 
@@ -110,8 +113,11 @@ export interface DatabaseState {
   supplier_payments: SupplierPayment[];
   whatsapp_outbox: WhatsappOutbox[];
   whatsapp_gateway_config: WhatsAppGatewayConfig | null;
+  design_archive_config: DesignArchiveConfig | null;
+  ui_settings: UiSettings | null;
   tax_settings: TaxSettings | null;
   audit_logs: AuditLog[];
+  cancellation_requests: CancellationRequest[];
   insentif_rates: InsentifRate[];
   counters: Record<string, number>;
 }
@@ -192,6 +198,32 @@ export function buildDefaultWhatsappGatewayConfig(): WhatsAppGatewayConfig {
       .trim()
       .replace(/\/+$/, ''),
     aktif: Boolean(webhookUrl),
+    updated_at: null,
+    updated_by: null,
+  };
+}
+
+export function buildDefaultDesignArchiveConfig(): DesignArchiveConfig {
+  return {
+    id: 1,
+    enabled: false,
+    server_dir: 'D:\\ReffoBackups\\Desain',
+    schedule_hour: 23,
+    retention_count: 30,
+    include_preview: true,
+    include_tiff: true,
+    include_master: true,
+    last_run_at: null,
+    last_file: null,
+    updated_at: null,
+    updated_by: null,
+  };
+}
+
+export function buildDefaultUiSettings(): UiSettings {
+  return {
+    id: 1,
+    modal_close_on_backdrop: false,
     updated_at: null,
     updated_by: null,
   };
@@ -1466,8 +1498,11 @@ function createInitialSeed(writeCredentials = true): DatabaseState {
     supplier_payments: [],
     whatsapp_outbox: [],
     whatsapp_gateway_config: buildDefaultWhatsappGatewayConfig(),
+    design_archive_config: buildDefaultDesignArchiveConfig(),
+    ui_settings: buildDefaultUiSettings(),
     tax_settings: buildDefaultTaxSettings(),
     audit_logs: [],
+    cancellation_requests: [],
     insentif_rates: buildDefaultInsentifRates(),
     counters: {
       users: 6,
@@ -1500,6 +1535,7 @@ function createInitialSeed(writeCredentials = true): DatabaseState {
       supplier_payments: 0,
       whatsapp_outbox: 0,
       audit_logs: 0,
+      cancellation_requests: 0,
       insentif_rates: DEFAULT_INSENTIF_RATES.length,
     },
   };
@@ -1557,6 +1593,15 @@ class Store {
       this.state.counters.audit_logs = 0;
       changed = true;
     }
+    if (!Array.isArray(this.state.cancellation_requests)) {
+      this.state.cancellation_requests = [];
+      this.state.counters.cancellation_requests = 0;
+      changed = true;
+    } else {
+      for (const r of this.state.cancellation_requests) {
+        if (r.kind !== 'edit' && r.kind !== 'cancel') { r.kind = 'cancel'; changed = true; }
+      }
+    }
 
     const waDefault = buildDefaultWhatsappGatewayConfig();
     const waConfig = this.state.whatsapp_gateway_config;
@@ -1592,6 +1637,40 @@ class Store {
         waConfig.updated_by = null;
         changed = true;
       }
+    }
+
+    const daDefault = buildDefaultDesignArchiveConfig();
+    const da = this.state.design_archive_config;
+    if (!da || typeof da !== 'object') {
+      this.state.design_archive_config = daDefault;
+      changed = true;
+    } else {
+      const patch = da as unknown as Record<string, unknown>;
+      if (!Number.isFinite(Number(patch.id))) { patch.id = 1; changed = true; }
+      if (typeof patch.enabled !== 'boolean') { patch.enabled = daDefault.enabled; changed = true; }
+      if (typeof patch.server_dir !== 'string') { patch.server_dir = daDefault.server_dir; changed = true; }
+      if (!Number.isFinite(Number(patch.schedule_hour))) { patch.schedule_hour = daDefault.schedule_hour; changed = true; }
+      if (!Number.isFinite(Number(patch.retention_count))) { patch.retention_count = daDefault.retention_count; changed = true; }
+      if (typeof patch.include_preview !== 'boolean') { patch.include_preview = daDefault.include_preview; changed = true; }
+      if (typeof patch.include_tiff !== 'boolean') { patch.include_tiff = daDefault.include_tiff; changed = true; }
+      if (typeof patch.include_master !== 'boolean') { patch.include_master = daDefault.include_master; changed = true; }
+      if (patch.last_run_at === undefined) { patch.last_run_at = null; changed = true; }
+      if (patch.last_file === undefined) { patch.last_file = null; changed = true; }
+      if (patch.updated_at === undefined) { patch.updated_at = null; changed = true; }
+      if (patch.updated_by === undefined) { patch.updated_by = null; changed = true; }
+    }
+
+    const uiDefault = buildDefaultUiSettings();
+    const ui = this.state.ui_settings;
+    if (!ui || typeof ui !== 'object') {
+      this.state.ui_settings = uiDefault;
+      changed = true;
+    } else {
+      const p = ui as unknown as Record<string, unknown>;
+      if (!Number.isFinite(Number(p.id))) { p.id = 1; changed = true; }
+      if (typeof p.modal_close_on_backdrop !== 'boolean') { p.modal_close_on_backdrop = uiDefault.modal_close_on_backdrop; changed = true; }
+      if (p.updated_at === undefined) { p.updated_at = null; changed = true; }
+      if (p.updated_by === undefined) { p.updated_by = null; changed = true; }
     }
 
     if (!this.state.tax_settings) {

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PackageCheck, Search, Lock, Upload, Eraser } from 'lucide-react';
 import type { Order, UserRole } from '../../types';
 import { STATUS_BAYAR_LABEL, formatRupiah, statusBadgeStyle } from '../../lib/format';
+import { canViewPricing } from '../../lib/access';
 import { apiFetch } from '../../lib/api';
 
 interface SerahTerimaViewProps {
@@ -32,7 +33,7 @@ export const SerahTerimaView: React.FC<SerahTerimaViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const isAdvertising = role === 'advertising';
+  const showPricing = canViewPricing(role);
 
   useEffect(() => {
     setTandaTangan(null);
@@ -182,7 +183,7 @@ export const SerahTerimaView: React.FC<SerahTerimaViewProps> = ({
                 <th className="text-left px-4 py-3">No. Nota</th>
                 <th className="text-left px-4 py-3">Pelanggan / Instansi</th>
                 <th className="text-left px-4 py-3">Jumlah Item</th>
-                {!isAdvertising && <th className="text-right px-4 py-3">Sisa Tagihan</th>}
+                {showPricing && <th className="text-right px-4 py-3">Sisa Tagihan</th>}
                 <th className="text-left px-4 py-3">Status Bayar</th>
                 <th className="text-right px-4 py-3">Aksi</th>
               </tr>
@@ -202,7 +203,7 @@ export const SerahTerimaView: React.FC<SerahTerimaViewProps> = ({
                     <td data-label="Item" className="px-4 py-3 text-slate-700 font-mono tabular-nums">
                       {order.items.length} item
                     </td>
-                    {!isAdvertising && (
+                    {showPricing && (
                       <td
                         data-label="Sisa Tagihan"
                         className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-slate-900"

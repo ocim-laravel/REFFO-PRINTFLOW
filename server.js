@@ -5,6 +5,7 @@ import fs3 from "node:fs";
 import path4 from "node:path";
 import crypto3 from "node:crypto";
 import multer from "multer";
+import { ZipArchive } from "archiver";
 import { GoogleGenAI, Type } from "@google/genai";
 
 // server/store.ts
@@ -45,6 +46,7 @@ function verifyPassword(password, storedHash) {
   const parts = storedHash.split(":");
   if (parts.length !== 3) return false;
   const [, salt, hexKey] = parts;
+  if (typeof salt !== "string" || typeof hexKey !== "string") return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const keyBuf = Buffer.from(hexKey, "hex");
   if (derived.length !== keyBuf.length) return false;
@@ -129,8 +131,11 @@ var SYNC_TABLES = [
   "supplier_payments",
   "whatsapp_outbox",
   "whatsapp_gateway_config",
+  "design_archive_config",
+  "ui_settings",
   "tax_settings",
   "insentif_rates",
+  "cancellation_requests",
   "audit_logs"
 ];
 function cloneState(state) {
@@ -273,6 +278,7 @@ var MySqlAdapter = class {
       { table: "order_items", column: "klik_per_lembar", ddl: "INT NOT NULL DEFAULT 1" },
       { table: "order_items", column: "ukuran_lembar", ddl: "VARCHAR(80) NULL" },
       { table: "order_items", column: "ditata_at", ddl: "VARCHAR(40) NULL" },
+      { table: "order_items", column: "tiff_downloaded_at", ddl: "VARCHAR(40) NULL" },
       { table: "order_items", column: "qty_tercetak", ddl: "INT NOT NULL DEFAULT 0" },
       { table: "order_items", column: "acc_pelanggan_at", ddl: "VARCHAR(40) NULL" },
       { table: "order_items", column: "acc_pelanggan_nama", ddl: "VARCHAR(150) NULL" },
@@ -404,6 +410,32 @@ var MySqlAdapter = class {
         )`
       },
       {
+        name: "design_archive_config",
+        ddl: `CREATE TABLE IF NOT EXISTS \`design_archive_config\` (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          enabled TINYINT(1) NOT NULL DEFAULT 0,
+          server_dir VARCHAR(500) NOT NULL DEFAULT '',
+          schedule_hour INT NOT NULL DEFAULT 23,
+          retention_count INT NOT NULL DEFAULT 30,
+          include_preview TINYINT(1) NOT NULL DEFAULT 1,
+          include_tiff TINYINT(1) NOT NULL DEFAULT 1,
+          include_master TINYINT(1) NOT NULL DEFAULT 1,
+          last_run_at VARCHAR(40) NULL,
+          last_file VARCHAR(1000) NULL,
+          updated_at VARCHAR(40) NULL,
+          updated_by INT NULL
+        )`
+      },
+      {
+        name: "ui_settings",
+        ddl: `CREATE TABLE IF NOT EXISTS \`ui_settings\` (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          modal_close_on_backdrop TINYINT(1) NOT NULL DEFAULT 0,
+          updated_at VARCHAR(40) NULL,
+          updated_by INT NULL
+        )`
+      },
+      {
         name: "tax_settings",
         ddl: `CREATE TABLE IF NOT EXISTS \`tax_settings\` (
           id INT AUTO_INCREMENT PRIMARY KEY,
@@ -501,6 +533,25 @@ var MySqlAdapter = class {
           FOREIGN KEY (order_item_id) REFERENCES order_items(id) ON DELETE CASCADE,
           FOREIGN KEY (tinta_warna_id) REFERENCES tinta_warna(id)
         )`
+      },
+      {
+        name: "cancellation_requests",
+        ddl: `CREATE TABLE IF NOT EXISTS \`cancellation_requests\` (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          kind VARCHAR(20) NOT NULL DEFAULT 'cancel',
+          order_id INT NOT NULL,
+          no_nota VARCHAR(60) NOT NULL,
+          requested_by INT NOT NULL,
+          requested_by_name VARCHAR(120) NOT NULL,
+          reason TEXT NOT NULL,
+          status ENUM('diminta','disetujui','ditolak','dibatalkan') NOT NULL DEFAULT 'diminta',
+          reviewed_by INT NULL,
+          reviewed_by_name VARCHAR(120) NULL,
+          review_note TEXT NULL,
+          created_at VARCHAR(40) NOT NULL,
+          resolved_at VARCHAR(40) NULL,
+          FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
+        )`
       }
     ];
     for (const table of tables) {
@@ -515,6 +566,8 @@ var MySqlAdapter = class {
       { table: "material_logs", name: "idx_material_logs_created", columns: "created_at" },
       { table: "design_revisions", name: "idx_design_revisions_order", columns: "order_id" },
       { table: "audit_logs", name: "idx_audit_logs_created", columns: "created_at" },
+      { table: "cancellation_requests", name: "idx_cancel_req_status", columns: "status, created_at" },
+      { table: "cancellation_requests", name: "idx_cancel_req_order", columns: "order_id" },
       { table: "order_items", name: "idx_order_items_machine", columns: "machine_id, status_produksi" },
       { table: "order_items", name: "idx_order_items_operator", columns: "operator_id" },
       { table: "supply_usages", name: "idx_supply_usages_created", columns: "created_at" },
@@ -533,6 +586,13 @@ var MySqlAdapter = class {
       if (Number(rows[0]?.cnt ?? 0) === 0) {
         await this.pool.query(`CREATE INDEX \`${idx.name}\` ON \`${idx.table}\` (${idx.columns})`);
       }
+    }
+    try {
+      const [cols] = await this.pool.query(`SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME='cancellation_requests' AND COLUMN_NAME='kind'`);
+      if (Number(cols[0]?.cnt ?? 0) === 0) {
+        await this.pool.query("ALTER TABLE `cancellation_requests` ADD COLUMN `kind` VARCHAR(20) NOT NULL DEFAULT 'cancel' AFTER `id`");
+      }
+    } catch {
     }
   }
   async withTransaction(fn) {
@@ -649,6 +709,12 @@ var MySqlAdapter = class {
       if (table === "whatsapp_gateway_config") {
         return state.whatsapp_gateway_config ? [state.whatsapp_gateway_config] : [];
       }
+      if (table === "design_archive_config") {
+        return state.design_archive_config ? [state.design_archive_config] : [];
+      }
+      if (table === "ui_settings") {
+        return state.ui_settings ? [state.ui_settings] : [];
+      }
       if (table === "tax_settings") {
         return state.tax_settings ? [state.tax_settings] : [];
       }
@@ -661,6 +727,12 @@ var MySqlAdapter = class {
       if (!previous) return [];
       if (table === "whatsapp_gateway_config") {
         return previous.whatsapp_gateway_config ? [previous.whatsapp_gateway_config] : [];
+      }
+      if (table === "design_archive_config") {
+        return previous.design_archive_config ? [previous.design_archive_config] : [];
+      }
+      if (table === "ui_settings") {
+        return previous.ui_settings ? [previous.ui_settings] : [];
       }
       if (table === "tax_settings") {
         return previous.tax_settings ? [previous.tax_settings] : [];
@@ -737,12 +809,15 @@ var MySqlAdapter = class {
     const [operational_expenses] = await this.pool.query("SELECT * FROM operational_expenses ORDER BY id");
     const [shifts] = await this.pool.query("SELECT * FROM shifts ORDER BY id");
     const [audit_logs] = await this.pool.query("SELECT * FROM audit_logs ORDER BY id");
+    const [cancellation_requests] = await this.pool.query("SELECT * FROM cancellation_requests ORDER BY id");
     const [suppliers] = await this.pool.query("SELECT * FROM suppliers ORDER BY id");
     const [purchase_orders] = await this.pool.query("SELECT * FROM purchase_orders ORDER BY id");
     const [goods_receipts] = await this.pool.query("SELECT * FROM goods_receipts ORDER BY id");
     const [supplier_payments] = await this.pool.query("SELECT * FROM supplier_payments ORDER BY id");
     const [whatsapp_outbox] = await this.pool.query("SELECT * FROM whatsapp_outbox ORDER BY id");
     const [whatsapp_gateway_config] = await this.pool.query("SELECT * FROM whatsapp_gateway_config ORDER BY id LIMIT 1");
+    const [design_archive_config] = await this.pool.query("SELECT * FROM design_archive_config ORDER BY id LIMIT 1");
+    const [ui_settings] = await this.pool.query("SELECT * FROM ui_settings ORDER BY id LIMIT 1");
     const [tax_settings] = await this.pool.query("SELECT * FROM tax_settings ORDER BY id LIMIT 1");
     const [insentif_rates] = await this.pool.query("SELECT * FROM insentif_rates ORDER BY id");
     const maxId = (rows) => rows.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
@@ -910,6 +985,7 @@ var MySqlAdapter = class {
       })),
       design_revisions,
       advertising_spks,
+      finishing_stages: [],
       material_logs: material_logs.map((l) => ({
         ...l,
         luas_netto_m2: Number(l.luas_netto_m2),
@@ -934,6 +1010,7 @@ var MySqlAdapter = class {
         selisih: Number(s.selisih)
       })),
       audit_logs,
+      cancellation_requests: cancellation_requests.map((r) => ({ ...r, kind: r.kind === "edit" ? "edit" : "cancel" })),
       suppliers: suppliers.map((s) => ({
         ...s,
         aktif: Number(s.aktif ?? 1) === 1
@@ -970,6 +1047,26 @@ var MySqlAdapter = class {
         aktif: Number(whatsapp_gateway_config[0].aktif ?? 0) === 1,
         updated_at: whatsapp_gateway_config[0].updated_at ?? null,
         updated_by: num(whatsapp_gateway_config[0].updated_by)
+      } : null,
+      design_archive_config: design_archive_config[0] ? {
+        id: Number(design_archive_config[0].id) || 1,
+        enabled: Number(design_archive_config[0].enabled ?? 0) === 1,
+        server_dir: String(design_archive_config[0].server_dir ?? ""),
+        schedule_hour: Number(design_archive_config[0].schedule_hour ?? 23),
+        retention_count: Number(design_archive_config[0].retention_count ?? 30),
+        include_preview: Number(design_archive_config[0].include_preview ?? 1) === 1,
+        include_tiff: Number(design_archive_config[0].include_tiff ?? 1) === 1,
+        include_master: Number(design_archive_config[0].include_master ?? 1) === 1,
+        last_run_at: design_archive_config[0].last_run_at ?? null,
+        last_file: design_archive_config[0].last_file ?? null,
+        updated_at: design_archive_config[0].updated_at ?? null,
+        updated_by: num(design_archive_config[0].updated_by)
+      } : null,
+      ui_settings: ui_settings[0] ? {
+        id: Number(ui_settings[0].id) || 1,
+        modal_close_on_backdrop: Number(ui_settings[0].modal_close_on_backdrop ?? 0) === 1,
+        updated_at: ui_settings[0].updated_at ?? null,
+        updated_by: num(ui_settings[0].updated_by)
       } : null,
       tax_settings: tax_settings[0] ? {
         id: Number(tax_settings[0].id) || 1,
@@ -1017,6 +1114,7 @@ var MySqlAdapter = class {
         supplier_payments: maxId(supplier_payments),
         whatsapp_outbox: maxId(whatsapp_outbox),
         audit_logs: maxId(audit_logs),
+        cancellation_requests: maxId(cancellation_requests),
         insentif_rates: maxId(insentif_rates)
       }
     };
@@ -1044,6 +1142,7 @@ var MySqlAdapter = class {
         "purchase_orders",
         "suppliers",
         "audit_logs",
+        "cancellation_requests",
         "shifts",
         "operational_expenses",
         "material_logs",
@@ -1561,6 +1660,35 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 
           ]
         );
       }
+      if (state.design_archive_config) {
+        const d = state.design_archive_config;
+        await conn.query(
+          `INSERT INTO design_archive_config (id, enabled, server_dir, schedule_hour, retention_count, include_preview, include_tiff, include_master, last_run_at, last_file, updated_at, updated_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            d.id || 1,
+            d.enabled ? 1 : 0,
+            d.server_dir ?? "",
+            d.schedule_hour ?? 23,
+            d.retention_count ?? 30,
+            d.include_preview ? 1 : 0,
+            d.include_tiff ? 1 : 0,
+            d.include_master ? 1 : 0,
+            d.last_run_at ?? null,
+            d.last_file ?? null,
+            d.updated_at ?? null,
+            d.updated_by ?? null
+          ]
+        );
+      }
+      if (state.ui_settings) {
+        const u = state.ui_settings;
+        await conn.query(
+          `INSERT INTO ui_settings (id, modal_close_on_backdrop, updated_at, updated_by)
+           VALUES (?, ?, ?, ?)`,
+          [u.id || 1, u.modal_close_on_backdrop ? 1 : 0, u.updated_at ?? null, u.updated_by ?? null]
+        );
+      }
       if (state.tax_settings) {
         const t = state.tax_settings;
         await conn.query(
@@ -1597,6 +1725,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 
           `INSERT INTO audit_logs (id, user_id, user_name, role, action, entity, entity_id, detail, ip, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [log.id, log.user_id, log.user_name, log.role, log.action, log.entity, log.entity_id, log.detail, log.ip, log.created_at]
+        );
+      }
+      for (const r of state.cancellation_requests ?? []) {
+        await conn.query(
+          `INSERT INTO cancellation_requests (id, kind, order_id, no_nota, requested_by, requested_by_name, reason, status, reviewed_by, reviewed_by_name, review_note, created_at, resolved_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [r.id, r.kind ?? "cancel", r.order_id, r.no_nota, r.requested_by, r.requested_by_name, r.reason, r.status, r.reviewed_by ?? null, r.reviewed_by_name ?? null, r.review_note ?? null, r.created_at, r.resolved_at ?? null]
         );
       }
       await conn.query("SET FOREIGN_KEY_CHECKS = 1");
@@ -1773,11 +1908,12 @@ function resolveBulkTiffMapping(params) {
         if (itemById.has(candidateId)) matchedId = candidateId;
       }
       if (!matchedId) {
-        const prefixIdxMatch = filename.match(/^0*(\d+)[-_.\s]/);
+        const prefixIdxMatch = filename.match(/^0*(\d+)[-_.\\s]/);
         if (prefixIdxMatch) {
           const idx = Number(prefixIdxMatch[1]) - 1;
           if (idx >= 0 && idx < items.length) {
-            matchedId = items[idx].id;
+            const item = items[idx];
+            if (item?.id) matchedId = item.id;
           }
         }
       }
@@ -1911,6 +2047,30 @@ function buildDefaultWhatsappGatewayConfig() {
     webhook_token: String(process.env.WHATSAPP_WEBHOOK_TOKEN ?? "").trim(),
     app_url: String(process.env.APP_URL ?? `http://localhost:${process.env.PORT ?? 3e3}`).trim().replace(/\/+$/, ""),
     aktif: Boolean(webhookUrl),
+    updated_at: null,
+    updated_by: null
+  };
+}
+function buildDefaultDesignArchiveConfig() {
+  return {
+    id: 1,
+    enabled: false,
+    server_dir: "D:\\ReffoBackups\\Desain",
+    schedule_hour: 23,
+    retention_count: 30,
+    include_preview: true,
+    include_tiff: true,
+    include_master: true,
+    last_run_at: null,
+    last_file: null,
+    updated_at: null,
+    updated_by: null
+  };
+}
+function buildDefaultUiSettings() {
+  return {
+    id: 1,
+    modal_close_on_backdrop: false,
     updated_at: null,
     updated_by: null
   };
@@ -2449,6 +2609,7 @@ function createInitialSeed(writeCredentials = true) {
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: null,
       deadline: isoOffsetDays(1, 17),
       created_at: isoOffsetDays(0, 8),
@@ -2480,6 +2641,7 @@ function createInitialSeed(writeCredentials = true) {
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: null,
       deadline: isoOffsetDays(1, 12),
       created_at: isoOffsetDays(-1, 8),
@@ -2511,6 +2673,7 @@ function createInitialSeed(writeCredentials = true) {
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: null,
       deadline: isoOffsetDays(2, 16),
       created_at: isoOffsetDays(-1, 10),
@@ -2542,6 +2705,7 @@ function createInitialSeed(writeCredentials = true) {
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: null,
       deadline: isoOffsetDays(0, 17),
       created_at: isoOffsetDays(-2, 9),
@@ -2573,6 +2737,7 @@ function createInitialSeed(writeCredentials = true) {
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: null,
       deadline: isoOffsetDays(2, 15),
       created_at: isoOffsetDays(0, 11),
@@ -2604,6 +2769,7 @@ function createInitialSeed(writeCredentials = true) {
       kurir_nama: "Kurir PT Graha",
       resi_pengiriman: null,
       waktu_serah_terima: isoOffsetDays(-3, 16),
+      tracking_status: "dikirim",
       catatan_pengecualian: null,
       deadline: isoOffsetDays(-3, 17),
       created_at: isoOffsetDays(-4, 9),
@@ -2866,11 +3032,17 @@ function createInitialSeed(writeCredentials = true) {
       updated_at: isoOffsetDays(-3, 16)
     }
   ];
-  orders[1].total_tagihan = 1380200;
-  orders[1].jumlah_dp = 1380200;
-  orders[3].total_tagihan = 88e4;
-  orders[5].total_tagihan = 1404e3;
-  orders[5].jumlah_dp = 1404e3;
+  if (orders[1]) {
+    orders[1].total_tagihan = 1380200;
+    orders[1].jumlah_dp = 1380200;
+  }
+  if (orders[3]) {
+    orders[3].total_tagihan = 88e4;
+  }
+  if (orders[5]) {
+    orders[5].total_tagihan = 1404e3;
+    orders[5].jumlah_dp = 1404e3;
+  }
   const order_payments = [
     {
       id: 1,
@@ -2972,6 +3144,14 @@ function createInitialSeed(writeCredentials = true) {
       lokasi_pasang: "Ballroom Lt. 3 Hotel Mulia Sentral",
       catatan_teknis: "Akses loading dock dibuka pukul 21.00 WIB, wajib helm proyek.",
       status_lapangan: "perakitan",
+      foto_before: null,
+      foto_after: null,
+      lat: null,
+      lng: null,
+      kurir_nama: null,
+      resi_pengiriman: null,
+      travel_status: null,
+      travel_notes: null,
       created_at: isoOffsetDays(-1, 8),
       updated_at: isoOffsetDays(0, 9)
     },
@@ -2983,6 +3163,14 @@ function createInitialSeed(writeCredentials = true) {
       lokasi_pasang: "Lobby Utama PT Graha Nusantara Mandiri",
       catatan_teknis: "Gunakan timer otomatis lampu 18.00-06.00 WIB.",
       status_lapangan: "selesai",
+      foto_before: null,
+      foto_after: null,
+      lat: null,
+      lng: null,
+      kurir_nama: null,
+      resi_pengiriman: null,
+      travel_status: null,
+      travel_notes: null,
       created_at: isoOffsetDays(-4, 9),
       updated_at: isoOffsetDays(-3, 15)
     }
@@ -3123,6 +3311,7 @@ function createInitialSeed(writeCredentials = true) {
     order_payments,
     design_revisions,
     advertising_spks,
+    finishing_stages: [],
     material_logs,
     operational_expenses,
     shifts: [],
@@ -3132,8 +3321,11 @@ function createInitialSeed(writeCredentials = true) {
     supplier_payments: [],
     whatsapp_outbox: [],
     whatsapp_gateway_config: buildDefaultWhatsappGatewayConfig(),
+    design_archive_config: buildDefaultDesignArchiveConfig(),
+    ui_settings: buildDefaultUiSettings(),
     tax_settings: buildDefaultTaxSettings(),
     audit_logs: [],
+    cancellation_requests: [],
     insentif_rates: buildDefaultInsentifRates(),
     counters: {
       users: 6,
@@ -3166,6 +3358,7 @@ function createInitialSeed(writeCredentials = true) {
       supplier_payments: 0,
       whatsapp_outbox: 0,
       audit_logs: 0,
+      cancellation_requests: 0,
       insentif_rates: DEFAULT_INSENTIF_RATES.length
     }
   };
@@ -3217,6 +3410,18 @@ var Store = class {
       this.state.counters.audit_logs = 0;
       changed = true;
     }
+    if (!Array.isArray(this.state.cancellation_requests)) {
+      this.state.cancellation_requests = [];
+      this.state.counters.cancellation_requests = 0;
+      changed = true;
+    } else {
+      for (const r of this.state.cancellation_requests) {
+        if (r.kind !== "edit" && r.kind !== "cancel") {
+          r.kind = "cancel";
+          changed = true;
+        }
+      }
+    }
     const waDefault = buildDefaultWhatsappGatewayConfig();
     const waConfig = this.state.whatsapp_gateway_config;
     if (!waConfig || typeof waConfig !== "object") {
@@ -3249,6 +3454,86 @@ var Store = class {
       }
       if (waConfig.updated_by === void 0) {
         waConfig.updated_by = null;
+        changed = true;
+      }
+    }
+    const daDefault = buildDefaultDesignArchiveConfig();
+    const da = this.state.design_archive_config;
+    if (!da || typeof da !== "object") {
+      this.state.design_archive_config = daDefault;
+      changed = true;
+    } else {
+      const patch = da;
+      if (!Number.isFinite(Number(patch.id))) {
+        patch.id = 1;
+        changed = true;
+      }
+      if (typeof patch.enabled !== "boolean") {
+        patch.enabled = daDefault.enabled;
+        changed = true;
+      }
+      if (typeof patch.server_dir !== "string") {
+        patch.server_dir = daDefault.server_dir;
+        changed = true;
+      }
+      if (!Number.isFinite(Number(patch.schedule_hour))) {
+        patch.schedule_hour = daDefault.schedule_hour;
+        changed = true;
+      }
+      if (!Number.isFinite(Number(patch.retention_count))) {
+        patch.retention_count = daDefault.retention_count;
+        changed = true;
+      }
+      if (typeof patch.include_preview !== "boolean") {
+        patch.include_preview = daDefault.include_preview;
+        changed = true;
+      }
+      if (typeof patch.include_tiff !== "boolean") {
+        patch.include_tiff = daDefault.include_tiff;
+        changed = true;
+      }
+      if (typeof patch.include_master !== "boolean") {
+        patch.include_master = daDefault.include_master;
+        changed = true;
+      }
+      if (patch.last_run_at === void 0) {
+        patch.last_run_at = null;
+        changed = true;
+      }
+      if (patch.last_file === void 0) {
+        patch.last_file = null;
+        changed = true;
+      }
+      if (patch.updated_at === void 0) {
+        patch.updated_at = null;
+        changed = true;
+      }
+      if (patch.updated_by === void 0) {
+        patch.updated_by = null;
+        changed = true;
+      }
+    }
+    const uiDefault = buildDefaultUiSettings();
+    const ui = this.state.ui_settings;
+    if (!ui || typeof ui !== "object") {
+      this.state.ui_settings = uiDefault;
+      changed = true;
+    } else {
+      const p = ui;
+      if (!Number.isFinite(Number(p.id))) {
+        p.id = 1;
+        changed = true;
+      }
+      if (typeof p.modal_close_on_backdrop !== "boolean") {
+        p.modal_close_on_backdrop = uiDefault.modal_close_on_backdrop;
+        changed = true;
+      }
+      if (p.updated_at === void 0) {
+        p.updated_at = null;
+        changed = true;
+      }
+      if (p.updated_by === void 0) {
+        p.updated_by = null;
         changed = true;
       }
     }
@@ -3639,6 +3924,9 @@ var Store = class {
       approval_status: raw.approval_status ?? "belum",
       approval_note: raw.approval_note ?? null,
       tanda_tangan_pengambil: raw.tanda_tangan_pengambil ?? null,
+      kurir_nama: raw.kurir_nama ?? null,
+      resi_pengiriman: raw.resi_pengiriman ?? null,
+      tracking_status: raw.tracking_status ?? "belum_dikirim",
       customer,
       admin_name: admin?.name ?? "Admin",
       designer_name: designer?.name ?? null,
@@ -3877,6 +4165,20 @@ data: ${payload}
 }
 function sanitizeUser(u) {
   return { id: u.id, name: u.name, email: u.email, role: u.role, active: u.active !== false };
+}
+function canViewPricingRole(role) {
+  return role === "admin" || role === "owner";
+}
+function maskOrderPricing(order, role) {
+  if (canViewPricingRole(role)) return order;
+  const o = { ...order };
+  const moneyKeys = ["total_tagihan", "jumlah_dp", "sisa_tagihan", "subtotal", "biaya_desain", "harga_satuan", "diskon_nota_persen", "diskon_nota_nominal", "pajak_ppn_persen", "pajak_pph23_persen", "pajak_ppn_nominal", "pajak_pph23_nominal", "grand_total", "dpp", "biaya_produksi", "nominal"];
+  for (const k of moneyKeys) {
+    if (k in o) o[k] = 0;
+  }
+  if (Array.isArray(o.items)) o.items = o.items.map((it) => maskOrderPricing(it, role));
+  if (Array.isArray(o.payments)) o.payments = o.payments.map((p) => ({ ...p, nominal: 0 }));
+  return o;
 }
 function extractToken(req) {
   const authHeader = req.header("authorization");
@@ -4163,6 +4465,71 @@ function hapusTiffLama(hari, pelaku, keringanan) {
     broadcastEvent("maintenance_updated");
   }
   return hasil;
+}
+function sanitizeArchivePart(value, fallback) {
+  const cleaned = String(value ?? "").trim().replace(/[<>:"/\\|?*\x00-\x1F]/g, "_").replace(/\s+/g, " ").slice(0, 80).replace(/[. ]+$/g, "");
+  return cleaned || fallback;
+}
+function collectDesignArchiveFiles(db, cfg) {
+  const files = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const order of db.orders) {
+    const customer = db.customers.find((c) => c.id === order.customer_id);
+    const created = new Date(order.created_at);
+    const yyyyMm = Number.isNaN(created.getTime()) ? "unknown-date" : created.toISOString().slice(0, 7);
+    const dd = Number.isNaN(created.getTime()) ? "00" : created.toISOString().slice(8, 10);
+    const cust = sanitizeArchivePart(customer?.nama_pelanggan ?? customer?.instansi ?? "Pelanggan", "Pelanggan");
+    const nota = sanitizeArchivePart(order.no_nota, `ORDER-${order.id}`);
+    const base = `${yyyyMm}/${dd}/${cust}/${nota}`;
+    const pushFile = (urlPath, label) => {
+      if (!urlPath) return;
+      const name = path4.basename(String(urlPath));
+      if (!name || name.includes("..")) return;
+      const diskPath = path4.join(UPLOADS_DIR, name);
+      if (!fs3.existsSync(diskPath)) return;
+      const key = `${base}/${label}-${name}`.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      files.push({ diskPath, zipPath: `${base}/${sanitizeArchivePart(label, "file")}-${name}`, orderId: order.id });
+    };
+    if (cfg.include_preview) {
+      for (const item of db.order_items.filter((i) => i.order_id === order.id)) pushFile(item.file_preview_acc, `preview-item-${item.id}`);
+    }
+    if (cfg.include_tiff) {
+      for (const item of db.order_items.filter((i) => i.order_id === order.id)) pushFile(item.file_cetak_tiff, `tiff-item-${item.id}`);
+    }
+    if (cfg.include_master) {
+      for (const item of db.order_items.filter((i) => i.order_id === order.id)) pushFile(item.file_master_arsip, `master-item-${item.id}`);
+      pushFile(order.file_master_arsip, "master-nota");
+    }
+  }
+  return files;
+}
+async function writeDesignArchiveZip(targetPath, cfg) {
+  const db = store.getState();
+  const files = collectDesignArchiveFiles(db, cfg);
+  await fs3.promises.mkdir(path4.dirname(targetPath), { recursive: true });
+  await new Promise((resolve, reject) => {
+    const output = fs3.createWriteStream(targetPath);
+    const archive = new ZipArchive({ zlib: { level: 9 } });
+    output.on("close", () => resolve());
+    output.on("error", reject);
+    archive.on("error", reject);
+    archive.pipe(output);
+    for (const f of files) archive.file(f.diskPath, { name: f.zipPath.replace(/\\/g, "/") });
+    void archive.finalize();
+  });
+  return { filesCount: files.length };
+}
+function pruneDesignArchives(dir, retention) {
+  if (!fs3.existsSync(dir)) return;
+  const files = fs3.readdirSync(dir).filter((f) => /^arsip-desain-.*\.zip$/i.test(f)).map((f) => ({ f, p: path4.join(dir, f), t: fs3.statSync(path4.join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+  for (const old of files.slice(Math.max(1, retention))) {
+    try {
+      fs3.unlinkSync(old.p);
+    } catch {
+    }
+  }
 }
 function clampPercent2(value) {
   const num = Number(value ?? 0);
@@ -4613,7 +4980,8 @@ data: ${JSON.stringify({ ok: true })}
       supplies: db.supplies ?? [],
       demo_switch_enabled: demoSwitchEnabled(),
       shifts,
-      tax_settings: db.tax_settings ?? buildDefaultTaxSettings()
+      tax_settings: db.tax_settings ?? buildDefaultTaxSettings(),
+      ui_settings: db.ui_settings ?? buildDefaultUiSettings()
     });
   });
   app.get("/api/badges", requireAuth(), (req, res) => {
@@ -4662,9 +5030,78 @@ data: ${JSON.stringify({ ok: true })}
       shift_aktif: user.role === "admin" ? Boolean(getOpenShiftFor(user.id)) : false
     });
   });
+  app.get("/api/admin/dashboard", requireAuth(["admin"]), (_req, res) => {
+    const db = store.getState();
+    const now = Date.now();
+    const dayMs = 864e5;
+    const soon = now + 3 * dayMs;
+    const activeOrders = db.orders.filter(activeOrderRaw).map((o) => store.hydrateOrder(o));
+    const reviewAcc = activeOrders.filter(
+      (o) => o.items.some((i) => i.status_produksi === "menunggu_acc" && !i.acc_admin_id)
+    );
+    const deadlineDekat = activeOrders.filter((o) => {
+      if (!o.deadline) return false;
+      if (store.isOrderSelesai(o)) return false;
+      const t = new Date(o.deadline).getTime();
+      return Number.isFinite(t) && t <= soon;
+    });
+    const jatuhTempo = activeOrders.filter((o) => {
+      if (!(o.sisa_tagihan > 0)) return false;
+      const jt = o.jatuh_tempo ? new Date(o.jatuh_tempo).getTime() : NaN;
+      return Number.isFinite(jt) && jt <= soon;
+    });
+    const siapDiambil = activeOrders.filter((o) => store.isOrderSiapDiambil(o));
+    const belumLunas = activeOrders.filter((o) => o.sisa_tagihan > 0);
+    const pickOrder = (o) => ({
+      id: o.id,
+      no_nota: o.no_nota,
+      nama_pelanggan: o.customer?.nama_pelanggan ?? "-",
+      instansi: o.customer?.instansi ?? "Perorangan",
+      deadline: o.deadline ?? null,
+      jatuh_tempo: o.jatuh_tempo ?? null,
+      sisa_tagihan: o.sisa_tagihan,
+      total_tagihan: o.total_tagihan,
+      status_bayar: o.status_bayar
+    });
+    res.json({
+      summary: {
+        review_acc: reviewAcc.length,
+        deadline_dekat: deadlineDekat.length,
+        jatuh_tempo: jatuhTempo.length,
+        siap_diambil: siapDiambil.length,
+        piutang_aktif: belumLunas.length,
+        total_aktif: activeOrders.length
+      },
+      review_acc: reviewAcc.slice(0, 8).map(pickOrder),
+      deadline_dekat: deadlineDekat.sort((a, b) => String(a.deadline ?? "").localeCompare(String(b.deadline ?? ""))).slice(0, 8).map(pickOrder),
+      jatuh_tempo: jatuhTempo.sort((a, b) => String(a.jatuh_tempo ?? "").localeCompare(String(b.jatuh_tempo ?? ""))).slice(0, 8).map(pickOrder),
+      siap_diambil: siapDiambil.slice(0, 8).map(pickOrder)
+    });
+  });
   app.get("/api/settings/tax", requireAuth(), (_req, res) => {
     const db = store.getState();
     res.json({ tax_settings: db.tax_settings ?? buildDefaultTaxSettings() });
+  });
+  app.get("/api/settings/ui", requireAuth(), (_req, res) => {
+    const db = store.getState();
+    res.json({ ui_settings: db.ui_settings ?? buildDefaultUiSettings() });
+  });
+  app.put("/api/owner/settings/ui", requireAuth(["owner"]), (req, res) => {
+    const user = getCurrentUser(req);
+    const db = store.getState();
+    const body = req.body ?? {};
+    const current = db.ui_settings ?? buildDefaultUiSettings();
+    const next = {
+      ...current,
+      id: 1,
+      modal_close_on_backdrop: body.modal_close_on_backdrop !== void 0 ? Boolean(body.modal_close_on_backdrop) : current.modal_close_on_backdrop,
+      updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+      updated_by: user.id
+    };
+    db.ui_settings = next;
+    auditRequest(req, "ui_settings_update", "settings", 1, `UI setting diperbarui: modal_close_on_backdrop=${next.modal_close_on_backdrop}.`);
+    store.persist();
+    res.json({ ui_settings: next });
   });
   app.put("/api/owner/settings/tax", requireAuth(["owner"]), (req, res) => {
     const user = getCurrentUser(req);
@@ -4896,17 +5333,8 @@ ${text}`,
       return;
     }
     const order = store.hydrateOrder(raw);
-    if (user.role === "advertising") {
-      res.json({
-        order: {
-          ...order,
-          total_tagihan: 0,
-          jumlah_dp: 0,
-          sisa_tagihan: 0,
-          payments: [],
-          items: order.items.map((i) => ({ ...i, harga_satuan_dipakai: 0, subtotal: 0 }))
-        }
-      });
+    if (!canViewPricingRole(user.role)) {
+      res.json({ order: maskOrderPricing(order, user.role) });
       return;
     }
     res.json({ order });
@@ -5145,6 +5573,7 @@ ${text}`,
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: null,
       deadline: parsedDeadline.iso,
       created_at: now,
@@ -5227,6 +5656,7 @@ ${text}`,
       res.status(422).json({ error: "Tidak ada item yang sedang menunggu ACC Admin." });
       return;
     }
+    const sumber = String(req.body.sumber ?? "admin").trim();
     const now = (/* @__PURE__ */ new Date()).toISOString();
     for (const item of waitingItems) {
       item.acc_admin_id = admin.id;
@@ -5234,10 +5664,71 @@ ${text}`,
       item.updated_at = now;
     }
     order.tanda_tangan_admin = admin.name;
+    if (sumber === "whatsapp_manual") {
+      order.approval_status = "disetujui";
+      order.approval_note = order.approval_note || "ACC manual admin berdasarkan konfirmasi WhatsApp.";
+    }
     order.updated_at = now;
+    recordAudit(admin, "design_approve", "order", order.id, `ACC desain ${order.no_nota} (sumber: ${sumber})`, clientIp(req));
     store.persist();
     broadcastEvent("design_reviewed", { orderId });
     res.json({ order: store.hydrateOrder(order) });
+  });
+  app.post("/api/admin/design-reviews/:orderId/remind-acc", requireAuth(["admin"]), (req, res) => {
+    const admin = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.orderId));
+    if (!order) {
+      res.status(404).json({ error: "Nota tidak ditemukan." });
+      return;
+    }
+    const customer = db.customers.find((c) => c.id === order.customer_id);
+    const noWa = normalizeWaNumber(customer?.no_wa ?? "");
+    if (!noWa) {
+      res.status(422).json({ error: "Nomor WhatsApp pelanggan tidak tersedia." });
+      return;
+    }
+    const token = String(order.approval_token ?? "").trim();
+    const link = token ? `${appBaseUrl()}/acc/${token}` : `${appBaseUrl()}/?nota=${order.no_nota}`;
+    const preview = db.order_items.find((i) => i.order_id === order.id && i.file_preview_acc)?.file_preview_acc ?? null;
+    const pesan = `Pengingat ACC desain Nota ${order.no_nota}. Mohon cek preview dan berikan persetujuan melalui tautan berikut.`;
+    const row = enqueueWa("preview_siap_acc", `remind_acc:${order.id}:${Date.now()}`, noWa, pesan, order.id, link, preview);
+    if (!row) {
+      res.status(422).json({ error: "Gagal membuat pengingat WA." });
+      return;
+    }
+    recordAudit(admin, "design_remind_acc", "order", order.id, `Kirim pengingat ACC WA ke ${noWa} untuk ${order.no_nota}`, clientIp(req));
+    store.persist();
+    void deliverWaOutbox();
+    res.json({ ok: true, outbox_id: row.id });
+  });
+  app.post("/api/orders/:id/send-whatsapp", requireAuth(["admin", "owner"]), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: "Nota tidak ditemukan." });
+      return;
+    }
+    const customer = db.customers.find((c) => c.id === order.customer_id);
+    const noWa = normalizeWaNumber(customer?.no_wa ?? "");
+    if (!noWa) {
+      res.status(422).json({ error: "Nomor WhatsApp pelanggan tidak tersedia." });
+      return;
+    }
+    const body = req.body ?? {};
+    const pesan = String(body.pesan ?? "").trim() || `Nota ${order.no_nota} dari Reffo PrintFlow. Total tagihan Rp ${Number(order.total_tagihan ?? 0).toLocaleString("id-ID")}.`;
+    const token = String(order.approval_token ?? "").trim();
+    const link = token ? `${appBaseUrl()}/acc/${token}` : `${appBaseUrl()}/?nota=${order.no_nota}`;
+    const row = enqueueWa("manual_kirim", `manual:${order.id}:${Date.now()}`, noWa, pesan, order.id, link, null);
+    if (!row) {
+      res.status(422).json({ error: "Gagal membuat pesan WhatsApp." });
+      return;
+    }
+    recordAudit(actor, "order_send_whatsapp", "order", order.id, `Kirim WA manual ke ${noWa} untuk ${order.no_nota}`, clientIp(req));
+    store.persist();
+    void deliverWaOutbox();
+    res.json({ ok: true, outbox_id: row.id });
   });
   app.post("/api/admin/design-reviews/:orderId/revise", requireAuth(["admin"]), (req, res) => {
     const admin = getCurrentUser(req);
@@ -5408,6 +5899,12 @@ ${text}`,
     broadcastEvent("payment_recorded", { orderId: order.id });
     res.json({ order: store.hydrateOrder(order) });
   });
+  const orderNeedsDesignCancelApproval = (orderId) => {
+    const db = store.getState();
+    const postAcc = /* @__PURE__ */ new Set(["antrean_cetak", "siap_tata", "proses_cetak", "cetak_ulang", "gagal_cetak", "antrean_finishing", "proses_finishing", "siap_diambil", "selesai"]);
+    return db.order_items.some((i) => i.order_id === orderId && (Boolean(i.acc_admin_id) || postAcc.has(i.status_produksi)));
+  };
+  const isItemDimensionLocked = (item) => ["proses_cetak", "cetak_ulang", "gagal_cetak", "antrean_finishing", "proses_finishing", "siap_diambil", "selesai"].includes(item.status_produksi);
   app.post("/api/orders/:id/void", requireAuth(["admin", "owner"]), (req, res) => {
     const actor = getCurrentUser(req);
     const db = store.getState();
@@ -5423,6 +5920,35 @@ ${text}`,
     const alasan = String(req.body.alasan_batal ?? "").trim();
     if (!alasan) {
       res.status(422).json({ error: "Alasan pembatalan wajib diisi untuk audit." });
+      return;
+    }
+    if (actor.role === "admin" && orderNeedsDesignCancelApproval(order.id)) {
+      const existing = db.cancellation_requests.find((r) => r.order_id === order.id && r.status === "diminta");
+      if (existing) {
+        res.status(409).json({ error: "Permintaan pembatalan sudah diajukan dan menunggu persetujuan desainer.", request: existing });
+        return;
+      }
+      const nowReq = (/* @__PURE__ */ new Date()).toISOString();
+      const reqRow = {
+        id: store.nextId("cancellation_requests"),
+        kind: "cancel",
+        order_id: order.id,
+        no_nota: order.no_nota,
+        requested_by: actor.id,
+        requested_by_name: actor.name,
+        reason: alasan,
+        status: "diminta",
+        reviewed_by: null,
+        reviewed_by_name: null,
+        review_note: null,
+        created_at: nowReq,
+        resolved_at: null
+      };
+      db.cancellation_requests.push(reqRow);
+      recordAudit(actor, "cancel_request_create", "order", order.id, `Permintaan pembatalan ${order.no_nota}: ${alasan}`, clientIp(req));
+      store.persist();
+      broadcastEvent("cancellation_requested", { orderId: order.id, requestId: reqRow.id });
+      res.status(202).json({ status: "menunggu_persetujuan_desainer", request: reqRow });
       return;
     }
     const sudahDibayar = round22(order.jumlah_dp);
@@ -5452,6 +5978,83 @@ ${text}`,
     store.persist();
     broadcastEvent("order_voided", { orderId: order.id });
     res.json({ order: store.hydrateOrder(order), refund_nominal: sudahDibayar });
+  });
+  app.post("/api/orders/:id/request-edit", requireAuth(["admin", "owner"]), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: "Nota tidak ditemukan." });
+      return;
+    }
+    if (order.status_nota === "batal") {
+      res.status(422).json({ error: "Nota sudah dibatalkan." });
+      return;
+    }
+    if (!orderNeedsDesignCancelApproval(order.id)) {
+      res.status(422).json({ error: "Order belum masuk tahap pasca-ACC desain. Edit dapat dilakukan langsung sesuai alur yang tersedia." });
+      return;
+    }
+    const alasan = String(req.body.alasan ?? "").trim();
+    if (!alasan) {
+      res.status(422).json({ error: "Alasan/perubahan yang diminta wajib diisi." });
+      return;
+    }
+    const existing = db.cancellation_requests.find((r) => r.order_id === order.id && r.status === "diminta" && r.kind === "edit");
+    if (existing) {
+      res.status(409).json({ error: "Permintaan edit sudah ada dan menunggu persetujuan desainer.", request: existing });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const reqRow = {
+      id: store.nextId("cancellation_requests"),
+      kind: "edit",
+      order_id: order.id,
+      no_nota: order.no_nota,
+      requested_by: actor.id,
+      requested_by_name: actor.name,
+      reason: alasan,
+      status: "diminta",
+      reviewed_by: null,
+      reviewed_by_name: null,
+      review_note: null,
+      created_at: now,
+      resolved_at: null
+    };
+    db.cancellation_requests.push(reqRow);
+    recordAudit(actor, "edit_request_create", "order", order.id, `Permintaan edit ${order.no_nota}: ${alasan}`, clientIp(req));
+    store.persist();
+    broadcastEvent("order_edit_requested", { orderId: order.id, requestId: reqRow.id });
+    res.status(202).json({ status: "menunggu_persetujuan_desainer", request: reqRow });
+  });
+  app.post("/api/orders/:id/apply-edit", requireAuth(["admin", "owner"]), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: "Nota tidak ditemukan." });
+      return;
+    }
+    if (order.status_nota === "batal") {
+      res.status(422).json({ error: "Nota sudah dibatalkan." });
+      return;
+    }
+    const needsApproval = orderNeedsDesignCancelApproval(order.id);
+    const approved = [...db.cancellation_requests].reverse().find((r) => r.order_id === order.id && r.kind === "edit" && r.status === "disetujui");
+    if (needsApproval && !approved) {
+      res.status(422).json({ error: "Nota pasca-ACC desain butuh persetujuan edit desainer sebelum diterapkan." });
+      return;
+    }
+    const body = req.body ?? {};
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (body.deadline !== void 0) order.deadline = body.deadline ? String(body.deadline) : null;
+    if (body.catatan_desain !== void 0) order.catatan_desain = String(body.catatan_desain ?? "").trim() || null;
+    order.updated_at = now;
+    if (approved) approved.review_note = [approved.review_note, `Applied by ${actor.name} at ${now}`].filter(Boolean).join(" | ");
+    recordAudit(actor, "order_edit_apply", "order", order.id, `Edit aman diterapkan pada ${order.no_nota}${needsApproval ? " setelah persetujuan desainer" : ""}.`, clientIp(req));
+    store.persist();
+    broadcastEvent("order_updated", { orderId: order.id });
+    res.json({ order: store.hydrateOrder(order), request: approved ?? null });
   });
   app.post("/api/orders/:id/reorder", requireAuth(["admin"]), (req, res) => {
     const admin = getCurrentUser(req);
@@ -5568,6 +6171,7 @@ ${text}`,
       kurir_nama: null,
       resi_pengiriman: null,
       waktu_serah_terima: null,
+      tracking_status: "belum_dikirim",
       catatan_pengecualian: `Reorder dari ${source.no_nota}`,
       deadline: null,
       created_at: now,
@@ -5890,7 +6494,7 @@ ${text}`,
     const db = store.getState();
     const designStatuses = ["menunggu_desain", "proses_desain", "menunggu_acc", "revisi"];
     const orders = db.orders.map((o) => store.hydrateOrder(o)).filter((o) => activeOrderRaw(o)).filter((o) => o.items.some((i) => designStatuses.includes(i.status_produksi))).sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-    res.json({ orders });
+    res.json({ orders: orders.map((o) => maskOrderPricing(o, "desainer")) });
   });
   app.post("/api/desainer/orders/:id/terima", requireAuth(["desainer"]), (req, res) => {
     const desainer = getCurrentUser(req);
@@ -6010,6 +6614,11 @@ ${text}`,
     if (body.preflight_cmyk_ok !== void 0) item.preflight_cmyk_ok = parseBool(body.preflight_cmyk_ok);
     if (body.preflight_bleed_ok !== void 0) item.preflight_bleed_ok = parseBool(body.preflight_bleed_ok);
     if (body.preflight_catatan !== void 0) item.preflight_catatan = String(body.preflight_catatan ?? "").trim() || null;
+    if (!(item.preflight_dpi_ok === true && item.preflight_cmyk_ok === true && item.preflight_bleed_ok === true)) {
+      if (req.file) cleanupUploadedFiles([req.file]);
+      res.status(422).json({ error: "Preflight wajib lolos: DPI, CMYK, dan bleed harus dicentang sebelum unggah TIFF." });
+      return;
+    }
     item.file_cetak_tiff = tiffName;
     item.updated_at = (/* @__PURE__ */ new Date()).toISOString();
     store.persist();
@@ -6079,6 +6688,11 @@ ${text}`,
         bleed: body.preflight_bleed_ok !== void 0 ? parseBool(body.preflight_bleed_ok) : void 0,
         catatan: body.preflight_catatan !== void 0 ? String(body.preflight_catatan ?? "").trim() || null : void 0
       };
+      if (!(preflight.dpi === true && preflight.cmyk === true && preflight.bleed === true)) {
+        cleanupUploadedFiles(files);
+        res.status(422).json({ error: "Preflight wajib lolos: DPI, CMYK, dan bleed harus dicentang sebelum unggah TIFF massal." });
+        return;
+      }
       for (const pair of resolution.mappings) {
         const file = fileByOriginal.get(pair.filename);
         const target = orderItems.find((i) => i.id === pair.itemId);
@@ -6190,6 +6804,199 @@ ${text}`,
     }
     return { totalMl: round22(rincian.reduce((sum, r) => sum + r.jumlah_ml, 0)), rincian, peringatan };
   };
+  app.get("/api/desainer/cancellation-requests", requireAuth(["desainer", "admin", "owner"]), (_req, res) => {
+    const db = store.getState();
+    const rows = [...db.cancellation_requests].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 100);
+    res.json({ requests: rows });
+  });
+  app.post("/api/desainer/cancellation-requests/:id/approve", requireAuth(["desainer"]), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const row = db.cancellation_requests.find((r) => r.id === Number(req.params.id));
+    if (!row) {
+      res.status(404).json({ error: "Permintaan tidak ditemukan." });
+      return;
+    }
+    if (row.status !== "diminta") {
+      res.status(422).json({ error: "Permintaan sudah diproses." });
+      return;
+    }
+    const order = db.orders.find((o) => o.id === row.order_id);
+    if (!order) {
+      res.status(404).json({ error: "Nota tidak ditemukan." });
+      return;
+    }
+    const note = String(req.body.review_note ?? "").trim();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (row.kind === "edit") {
+      row.status = "disetujui";
+      row.reviewed_by = actor.id;
+      row.reviewed_by_name = actor.name;
+      row.review_note = note || null;
+      row.resolved_at = now;
+      recordAudit(actor, "edit_request_approve", "order", order.id, `Permintaan edit ${order.no_nota} disetujui desainer. ${note}`, clientIp(req));
+      store.persist();
+      broadcastEvent("order_edit_approved", { orderId: order.id, requestId: row.id });
+      res.json({ request: row, order: store.hydrateOrder(order) });
+      return;
+    }
+    if (order.status_nota === "batal") {
+      res.status(422).json({ error: "Nota sudah batal." });
+      return;
+    }
+    const sudahDibayar = round22(order.jumlah_dp);
+    order.status_nota = "batal";
+    order.alasan_batal = row.reason;
+    order.updated_at = now;
+    if (sudahDibayar > 0) {
+      order.catatan_pengecualian = `VOID/REFUND: ${row.reason}. Dana diterima Rp ${sudahDibayar.toLocaleString("id-ID")} wajib direfund.`;
+    }
+    let cancelledItems = 0;
+    for (const item of db.order_items) {
+      if (item.order_id === order.id && item.status_produksi !== "selesai" && item.status_produksi !== "dibatalkan") {
+        item.status_produksi = "dibatalkan";
+        item.updated_at = now;
+        cancelledItems += 1;
+      }
+    }
+    row.status = "disetujui";
+    row.reviewed_by = actor.id;
+    row.reviewed_by_name = actor.name;
+    row.review_note = note || null;
+    row.resolved_at = now;
+    recordAudit(actor, "cancel_request_approve", "order", order.id, `Pembatalan ${order.no_nota} disetujui desainer. Alasan: ${row.reason}. Item dibatalkan: ${cancelledItems}`, clientIp(req));
+    store.persist();
+    broadcastEvent("order_voided", { orderId: order.id });
+    res.json({ order: store.hydrateOrder(order), request: row, refund_nominal: sudahDibayar });
+  });
+  app.post("/api/desainer/cancellation-requests/:id/reject", requireAuth(["desainer"]), (req, res) => {
+    const actor = getCurrentUser(req);
+    const db = store.getState();
+    const row = db.cancellation_requests.find((r) => r.id === Number(req.params.id));
+    if (!row) {
+      res.status(404).json({ error: "Permintaan pembatalan tidak ditemukan." });
+      return;
+    }
+    if (row.status !== "diminta") {
+      res.status(422).json({ error: "Permintaan pembatalan sudah diproses." });
+      return;
+    }
+    const note = String(req.body.review_note ?? "").trim();
+    row.status = "ditolak";
+    row.reviewed_by = actor.id;
+    row.reviewed_by_name = actor.name;
+    row.review_note = note || null;
+    row.resolved_at = (/* @__PURE__ */ new Date()).toISOString();
+    recordAudit(actor, "cancel_request_reject", "order", row.order_id, `Pembatalan ${row.no_nota} ditolak desainer. ${note}`, clientIp(req));
+    store.persist();
+    broadcastEvent("cancellation_rejected", { orderId: row.order_id, requestId: row.id });
+    res.json({ request: row });
+  });
+  app.get("/api/desainer/export/material-tinta", requireAuth(["desainer", "owner", "admin"]), (req, res) => {
+    const db = store.getState();
+    const type = String(req.query.type ?? "tinta");
+    const dari = req.query.dari ? String(req.query.dari) : null;
+    const sampai = req.query.sampai ? String(req.query.sampai) : null;
+    const inRange = (iso) => (!dari || iso.slice(0, 10) >= dari) && (!sampai || iso.slice(0, 10) <= sampai);
+    let csv = "";
+    let filename = `reffo-${type}.csv`;
+    if (type === "tinta") {
+      const rows = (db.pemakaian_tinta ?? []).filter((r) => inRange(r.created_at));
+      csv = toCsv(["Tanggal", "Order Item ID", "Grup ID", "Warna", "Jumlah (ml)", "Luas Cetak (m2)"], rows.map((r) => [r.created_at, r.order_item_id, r.grup_id ?? "", r.warna, r.jumlah_ml, r.luas_cetak_m2]));
+      filename = `reffo-pemakaian-tinta-${dari ?? "awal"}-${sampai ?? "akhir"}.csv`;
+    } else {
+      const rows = (db.material_logs ?? []).filter((r) => inRange(r.created_at));
+      csv = toCsv(["Tanggal", "Order ID", "Item ID", "Roll ID", "Bahan", "Panjang (m)", "Lebar (m)", "Luas Netto (m2)", "WOS Finishing (m2)", "WOS Potong (m2)", "Gagal Cetak (m2)", "Catatan"], rows.map((r) => [r.created_at, r.order_id ?? "", r.order_item_id ?? "", r.roll_id ?? "", r.nama_bahan ?? "", r.panjang_pakai_m ?? "", r.lebar_pakai_m ?? "", r.luas_netto_m2 ?? "", r.wos_finishing_m2 ?? "", r.wos_potong_m2 ?? "", r.gagal_cetak_m2 ?? "", r.catatan ?? ""]));
+      filename = `reffo-material-${dari ?? "awal"}-${sampai ?? "akhir"}.csv`;
+    }
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.send(csv);
+  });
+  const getDesignArchiveConfig = () => {
+    const db = store.getState();
+    if (!db.design_archive_config) {
+      db.design_archive_config = buildDefaultDesignArchiveConfig();
+      store.persist();
+    }
+    return db.design_archive_config;
+  };
+  app.get("/api/desainer/archive/config", requireAuth(["desainer"]), (_req, res) => {
+    res.json({ config: getDesignArchiveConfig() });
+  });
+  app.put("/api/desainer/archive/config", requireAuth(["desainer"]), (req, res) => {
+    const user = getCurrentUser(req);
+    const cfg = getDesignArchiveConfig();
+    const body = req.body ?? {};
+    if (body.enabled !== void 0) cfg.enabled = Boolean(body.enabled);
+    if (body.server_dir !== void 0) cfg.server_dir = String(body.server_dir ?? "").trim();
+    if (body.schedule_hour !== void 0) cfg.schedule_hour = Math.min(23, Math.max(0, Math.floor(Number(body.schedule_hour))));
+    if (body.retention_count !== void 0) cfg.retention_count = Math.min(365, Math.max(1, Math.floor(Number(body.retention_count))));
+    if (body.include_preview !== void 0) cfg.include_preview = Boolean(body.include_preview);
+    if (body.include_tiff !== void 0) cfg.include_tiff = Boolean(body.include_tiff);
+    if (body.include_master !== void 0) cfg.include_master = Boolean(body.include_master);
+    if (!cfg.server_dir) {
+      res.status(422).json({ error: "Folder backup server wajib diisi." });
+      return;
+    }
+    if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) {
+      res.status(422).json({ error: "Pilih minimal satu jenis file desain untuk diarsipkan." });
+      return;
+    }
+    cfg.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+    cfg.updated_by = user.id;
+    auditRequest(req, "design_archive_config_update", "design_archive_config", 1, "Pengaturan arsip desain diperbarui.");
+    store.persist();
+    res.json({ config: cfg });
+  });
+  app.post("/api/desainer/archive/download", requireAuth(["desainer"]), async (_req, res) => {
+    const cfg = getDesignArchiveConfig();
+    if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) {
+      res.status(422).json({ error: "Pilih minimal satu jenis file desain untuk diarsipkan." });
+      return;
+    }
+    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-").slice(0, 16);
+    const filename = `arsip-desain-${stamp}.zip`;
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    const archive = new ZipArchive({ zlib: { level: 9 } });
+    archive.on("error", (err) => {
+      console.error("[design-archive] download error", err);
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    archive.pipe(res);
+    const files = collectDesignArchiveFiles(store.getState(), cfg);
+    for (const f of files) archive.file(f.diskPath, { name: f.zipPath.replace(/\\/g, "/") });
+    auditRequest(_req, "design_archive_download", "design_archive_config", 1, `Arsip desain diunduh (${files.length} file).`);
+    store.persist();
+    await archive.finalize();
+  });
+  app.post("/api/desainer/archive/run", requireAuth(["desainer"]), async (req, res) => {
+    const cfg = getDesignArchiveConfig();
+    if (!cfg.server_dir) {
+      res.status(422).json({ error: "Folder backup server wajib diisi." });
+      return;
+    }
+    if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) {
+      res.status(422).json({ error: "Pilih minimal satu jenis file desain untuk diarsipkan." });
+      return;
+    }
+    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-").slice(0, 16);
+    const target = path4.join(cfg.server_dir, `arsip-desain-${stamp}.zip`);
+    try {
+      const result = await writeDesignArchiveZip(target, cfg);
+      pruneDesignArchives(cfg.server_dir, cfg.retention_count || 30);
+      cfg.last_run_at = (/* @__PURE__ */ new Date()).toISOString();
+      cfg.last_file = target;
+      cfg.updated_at = cfg.last_run_at;
+      auditRequest(req, "design_archive_run", "design_archive_config", 1, `Arsip desain disimpan ke ${target} (${result.filesCount} file).`);
+      store.persist();
+      res.json({ ok: true, file: target, files_count: result.filesCount, config: cfg });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Gagal membuat arsip desain." });
+    }
+  });
   app.get("/api/operator/queue", requireAuth(["operator_cetak"]), (_req, res) => {
     const db = store.getState();
     const items = db.order_items.filter((i) => ["antrean_cetak", "siap_tata", "proses_cetak", "gagal_cetak", "cetak_ulang"].includes(i.status_produksi)).filter((i) => {
@@ -6199,7 +7006,7 @@ ${text}`,
       const order = db.orders.find((o) => o.id === i.order_id);
       const customer = order ? db.customers.find((c) => c.id === order.customer_id) : null;
       return {
-        ...store.hydrateItem(i),
+        ...maskOrderPricing(store.hydrateItem(i), "operator_cetak"),
         no_nota: order?.no_nota ?? "-",
         instansi: customer?.instansi ?? "Perorangan",
         nama_pelanggan: customer?.nama_pelanggan ?? "-",
@@ -6251,6 +7058,57 @@ ${text}`,
     store.persist();
     broadcastEvent("production_updated", { orderId: item.order_id });
     res.json({ item: store.hydrateItem(item) });
+  });
+  app.post("/api/operator/items/:id/mark-tiff-downloaded", requireAuth(["operator_cetak"]), (req, res) => {
+    const operator = getCurrentUser(req);
+    const db = store.getState();
+    const item = db.order_items.find((i) => i.id === parsePositiveId(req.params.id));
+    if (!item) {
+      res.status(404).json({ error: "Item tidak ditemukan." });
+      return;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    item.tiff_downloaded_at = now;
+    item.updated_at = now;
+    store.persist();
+    auditRequest(req, "operator_tiff_downloaded", "order_item", item.id, `${operator.name} mengunduh TIFF ${item.nama_item ?? ""}.`);
+    res.json({ item: store.hydrateItem(item) });
+  });
+  app.post("/api/operator/download-tiff-zip", requireAuth(["operator_cetak"]), async (req, res) => {
+    const db = store.getState();
+    const ids = Array.isArray(req.body?.item_ids) ? req.body.item_ids.map((v) => Number(v)).filter((n) => Number.isFinite(n)) : [];
+    if (ids.length === 0) {
+      res.status(400).json({ error: "Pilih minimal 1 item." });
+      return;
+    }
+    const items = db.order_items.filter((i) => ids.includes(i.id) && i.file_cetak_tiff);
+    if (items.length === 0) {
+      res.status(404).json({ error: "Tidak ada file TIFF untuk diunduh." });
+      return;
+    }
+    const archiverModule = await import("archiver");
+    const archiver = archiverModule.default ?? archiverModule;
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", 'attachment; filename="tiff-selected.zip"');
+    const archive = archiver("zip", { zlib: { level: 9 } });
+    archive.on("error", (err) => {
+      console.error(err);
+      res.status(500).end();
+    });
+    archive.pipe(res);
+    const uploadsDir = path4.resolve(process.cwd(), "uploads");
+    for (const it of items) {
+      const rel = String(it.file_cetak_tiff).replace(/^\/+uploads\/+/, "");
+      const resolved = path4.resolve(uploadsDir, path4.basename(rel));
+      if (resolved.startsWith(uploadsDir + path4.sep)) {
+        try {
+          const fs4 = await import("node:fs");
+          if (fs4.existsSync(resolved)) archive.file(resolved, { name: path4.basename(resolved) });
+        } catch {
+        }
+      }
+    }
+    await archive.finalize();
   });
   app.post("/api/operator/items/:id/siap-tata", requireAuth(["operator_cetak"]), (req, res) => {
     const operator = getCurrentUser(req);
@@ -6435,7 +7293,8 @@ ${text}`,
                 status: "tersedia",
                 created_at: now
               });
-              offcutId = db.material_offcuts[db.material_offcuts.length - 1].id;
+              const offcutList = db.material_offcuts;
+              offcutId = offcutList[offcutList.length - 1]?.id ?? 0;
             }
             db.material_logs.push({
               id: store.nextId("material_logs"),
@@ -6613,7 +7472,7 @@ ${text}`,
         status: "tersedia",
         created_at: now
       });
-      offcutId = db.material_offcuts[db.material_offcuts.length - 1].id;
+      offcutId = db.material_offcuts[db.material_offcuts.length - 1]?.id ?? 0;
       gi.offcut_id = offcutId;
     }
     db.material_logs.push({
@@ -6699,7 +7558,8 @@ ${text}`,
           res.status(422).json({ error: "Nota item sudah dibatalkan (void)." });
           return;
         }
-        const product = db2.products.find((p) => p.id === items[0].product_id);
+        const firstItem = items[0];
+        const product = firstItem ? db2.products.find((p) => p.id === firstItem.product_id) : null;
         const machine = mesinUtamaCetak(db2, product);
         if (!machine) {
           res.status(422).json({ error: "Mesin cetak aktif belum tersedia." });
@@ -6747,7 +7607,7 @@ ${text}`,
         grupId = id;
         store.persist();
         auditRequest(req, "operator_grup_dibuat", "cetak_grup", id, `${operator.name} membuat grup ${grup2.kode_grup} (${items.length} item).`);
-        broadcastEvent("production_updated", { orderId: items[0].order_id });
+        broadcastEvent("production_updated", { orderId: items[0]?.order_id ?? 0 });
       }
     );
     if (!grupId) return;
@@ -6922,6 +7782,10 @@ ${text}`,
           res.status(422).json({ error: "Panjang bahan rusak wajib lebih dari 0 meter." });
           return;
         }
+        if (!String(alasan ?? "").trim()) {
+          res.status(422).json({ error: "Catatan/alasan gagal cetak wajib diisi." });
+          return;
+        }
         if (roll.panjang_sisa_m + 1e-3 < panjangRusak) {
           res.status(422).json({ error: "Panjang rusak melebihi sisa roll aktif." });
           return;
@@ -6983,14 +7847,14 @@ ${text}`,
     if (items.some((i) => !["antrean_cetak", "proses_cetak"].includes(i.status_produksi)) || items.some((i) => {
       const order = db.orders.find((o) => o.id === i.order_id);
       return !order || !activeOrderRaw(order);
-    }) || hydrated.some((i) => !i.ukuran_kotor || i.product_id !== items[0].product_id)) {
+    }) || hydrated.some((i) => !i.ukuran_kotor || i.product_id !== items[0]?.product_id)) {
       res.status(422).json({
         error: "Semua item harus aktif, berstatus antrean/proses cetak, bertipe meteran, dan memakai bahan produk yang sama."
       });
       return;
     }
     const machine = db.machines.find(
-      (m) => m.id === Number(body.machine_id ?? items[0].machine_id ?? 0) && m.aktif
+      (m) => m.id === Number(body.machine_id ?? items[0]?.machine_id ?? 0) && m.aktif
     );
     if (!machine) {
       res.status(422).json({ error: "Mesin cetak aktif wajib dipilih untuk batch nesting." });
@@ -7031,7 +7895,7 @@ ${text}`,
     db.print_batches.push(batch);
     auditRequest(req, "batch_nesting_created", "batch", batch.id, `Batch ${batch.kode_batch}: ${ids.length} item, lebar ${stats.lebar_gabungan_m} m.`);
     store.persist();
-    broadcastEvent("production_updated", { orderId: items[0].order_id });
+    broadcastEvent("production_updated", { orderId: items[0]?.order_id ?? 0 });
     res.status(201).json({
       batch: { ...batch, machine_name: machine.nama_mesin, operator_name: operator.name },
       stats,
@@ -7081,7 +7945,7 @@ ${text}`,
       const order = db.orders.find((o) => o.id === i.order_id);
       const customer = order ? db.customers.find((c) => c.id === order.customer_id) : null;
       return {
-        ...store.hydrateItem(i),
+        ...maskOrderPricing(store.hydrateItem(i), "finishing"),
         no_nota: order?.no_nota ?? "-",
         instansi: customer?.instansi ?? "Perorangan",
         nama_pelanggan: customer?.nama_pelanggan ?? "-",
@@ -7175,6 +8039,75 @@ ${text}`,
     enqueueSiapDiambil(item.order_id);
     res.json({ item: store.hydrateItem(item), foto_finishing: item.foto_finishing });
   });
+  app.post("/api/finishing/items/:id/stages", requireAuth(["finishing"]), uploadPhoto.single("foto"), (req, res) => {
+    const user = getCurrentUser(req);
+    const db = store.getState();
+    const item = db.order_items.find((i) => i.id === parsePositiveId(req.params.id));
+    if (!item || !["antrean_finishing", "proses_finishing"].includes(item.status_produksi)) {
+      if (req.file) cleanupUploadedFiles([req.file]);
+      res.status(403).json({ error: "Item tidak berada di antrean finishing." });
+      return;
+    }
+    const body = req.body ?? {};
+    const stage = String(body.stage ?? "").trim().toLowerCase();
+    const validStages = ["", "potong", "laminasi", "jahit", "qc_fisik", "selesai"];
+    if (!validStages.includes(stage)) {
+      res.status(422).json({ error: 'Stage harus "potong", "laminasi", "jahit", "qc_fisik" atau "selesai".' });
+      return;
+    }
+    const catatan = String(body.catatan ?? "").trim();
+    const stageValue = stage;
+    if (req.file) {
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      db.finishing_stages.push({
+        id: store.nextId("finishing_stages"),
+        order_item_id: item.id,
+        stage: stageValue,
+        foto_path: `/uploads/${req.file.filename}`,
+        catatan: catatan || null,
+        created_at: now
+      });
+      item.updated_at = now;
+      if (stage === "selesai") {
+        item.status_produksi = "siap_diambil";
+        enqueueSiapDiambil(item.order_id);
+      } else if (stage === "qc_fisik") {
+        item.status_produksi = "proses_finishing";
+      }
+      auditRequest(req, "finishing_stage", "finishing_stage", item.id, `Stage ${stage} oleh ${user.name}${catatan ? ` | ${catatan}` : ""}.`);
+      store.persist();
+      broadcastEvent("production_updated", { orderId: item.order_id });
+      res.json({ item: store.hydrateItem(item) });
+    } else {
+      const stageValue2 = stage;
+      db.finishing_stages.push({
+        id: store.nextId("finishing_stages"),
+        order_item_id: item.id,
+        stage: stageValue2,
+        foto_path: null,
+        catatan: catatan || null,
+        created_at: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      item.updated_at = (/* @__PURE__ */ new Date()).toISOString();
+      store.persist();
+      broadcastEvent("production_updated", { orderId: item.order_id });
+      res.json({ item: store.hydrateItem(item) });
+    }
+  });
+  app.get("/api/orders/:id/finishing-stages", requireAuth(["finishing", "admin"]), (req, res) => {
+    const db = store.getState();
+    const order = db.orders.find((o) => o.id === Number(req.params.id));
+    if (!order) {
+      res.status(404).json({ error: "Nota tidak ditemukan." });
+      return;
+    }
+    const stages = db.finishing_stages.filter((s) => s.order_item_id !== void 0).map((s) => ({
+      ...s,
+      order_item_id: s.order_item_id,
+      item_nama: db.order_items.find((i) => i.id === s.order_item_id)?.nama_item ?? null
+    })).sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    res.json({ order_id: order.id, stages, order_no_nota: order.no_nota });
+  });
   app.get("/api/advertising/spks", requireAuth(["advertising", "owner", "admin"]), (req, res) => {
     const db = store.getState();
     const statusFilter = String(req.query.status ?? "");
@@ -7213,6 +8146,64 @@ ${text}`,
     broadcastEvent("spk_updated", { orderId: spk.order_id });
     res.json({ spk });
   });
+  app.post("/api/advertising/spks", requireAuth(["advertising"]), uploadPhoto.fields([{ name: "foto_before" }, { name: "foto_after" }]), (req, res) => {
+    const db = store.getState();
+    const user = getCurrentUser(req);
+    const order = db.orders.find((o) => o.id === Number(req.body?.order_id));
+    if (!order) {
+      res.status(404).json({ error: "Order tidak ditemukan." });
+      return;
+    }
+    const body = req.body ?? {};
+    const jenis_pekerjaan = String(body.jenis_pekerjaan ?? "").trim();
+    const ukuran_konstruksi = String(body.ukuran_konstruksi ?? "").trim();
+    const lokasi_pasang = String(body.lokasi_pasang ?? "").trim();
+    const catatan_teknis = String(body.catatan_teknis ?? "").trim();
+    const status_lapangan = body.status_lapangan ?? "antrean";
+    if (!jenis_pekerjaan || !ukuran_konstruksi || !lokasi_pasang) {
+      res.status(422).json({ error: "jenis_pekerjaan, ukuran_konstruksi, dan lokasi_pasang wajib diisi." });
+      return;
+    }
+    const spk = {
+      id: store.nextId("advertising_spks"),
+      order_id: order.id,
+      jenis_pekerjaan,
+      ukuran_konstruksi,
+      lokasi_pasang,
+      catatan_teknis: catatan_teknis || null,
+      status_lapangan,
+      foto_before: null,
+      foto_after: null,
+      lat: null,
+      lng: null,
+      kurir_nama: null,
+      resi_pengiriman: null,
+      travel_status: null,
+      travel_notes: null,
+      created_at: (/* @__PURE__ */ new Date()).toISOString(),
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    const files = req.files;
+    const fotoBeforeFiles = files?.foto_before;
+    if (fotoBeforeFiles && fotoBeforeFiles.length > 0) {
+      spk.foto_before = `/uploads/${fotoBeforeFiles[0].filename}`;
+    }
+    const fotoAfterFiles = files?.foto_after;
+    if (fotoAfterFiles && fotoAfterFiles.length > 0) {
+      spk.foto_after = `/uploads/${fotoAfterFiles[0].filename}`;
+    }
+    if (typeof body.lat === "number") spk.lat = body.lat;
+    if (typeof body.lng === "number") spk.lng = body.lng;
+    spk.kurir_nama = String(body.kurir_nama ?? "").trim() || null;
+    spk.resi_pengiriman = String(body.resi_pengiriman ?? "").trim() || null;
+    spk.travel_status = String(body.travel_status ?? "").trim() || null;
+    spk.travel_notes = String(body.travel_notes ?? "").trim() || null;
+    db.advertising_spks.push(spk);
+    store.persist();
+    auditRequest(req, "advertising_spk", "advertising_spk", spk.id, `SPK dibuat oleh ${user.name}.`);
+    broadcastEvent("spk_updated", { orderId: spk.order_id });
+    res.json({ spk });
+  });
   app.get("/api/serah-terima", requireAuth(["admin", "desainer", "operator_cetak", "finishing", "advertising"]), (req, res) => {
     const user = getCurrentUser(req);
     const q = String(req.query.q ?? "").trim().toLowerCase();
@@ -7223,15 +8214,8 @@ ${text}`,
         (o) => o.no_nota.toLowerCase().includes(q) || (o.customer?.instansi ?? "").toLowerCase().includes(q) || (o.customer?.nama_pelanggan ?? "").toLowerCase().includes(q)
       );
     }
-    if (user.role === "advertising") {
-      orders = orders.map((o) => ({
-        ...o,
-        total_tagihan: 0,
-        jumlah_dp: 0,
-        sisa_tagihan: 0,
-        payments: [],
-        items: o.items.map((i) => ({ ...i, harga_satuan_dipakai: 0, subtotal: 0 }))
-      }));
+    if (!canViewPricingRole(user.role)) {
+      orders = orders.map((o) => maskOrderPricing(o, user.role));
     }
     res.json({ orders });
   });
@@ -7255,7 +8239,7 @@ ${text}`,
         res.status(403).json({ error: "Nota ini belum siap diambil atau sudah diserahkan." });
         return;
       }
-      const { nama_pengambil, no_wa_pengambil, catatan_pengecualian, tanda_tangan_pengambil, kurir_nama, resi_pengiriman } = req.body;
+      const { nama_pengambil, no_wa_pengambil, catatan_pengecualian, tanda_tangan_pengambil, kurir_nama, resi_pengiriman, tracking_status } = req.body;
       if (!nama_pengambil?.trim() || !no_wa_pengambil?.trim()) {
         res.status(422).json({ error: "Nama pengambil dan No. WhatsApp pengambil wajib diisi." });
         return;
@@ -7269,6 +8253,7 @@ ${text}`,
         }
         signature = value;
       }
+      const status = tracking_status ?? "belum_dikirim";
       const now = (/* @__PURE__ */ new Date()).toISOString();
       order.nama_pengambil = nama_pengambil.trim();
       order.no_wa_pengambil = no_wa_pengambil.trim();
@@ -7319,15 +8304,8 @@ ${text}`,
         (o) => o.no_nota.toLowerCase().includes(q) || (o.customer?.instansi ?? "").toLowerCase().includes(q) || (o.customer?.nama_pelanggan ?? "").toLowerCase().includes(q)
       );
     }
-    if (actor.role === "advertising") {
-      orders = orders.map((o) => ({
-        ...o,
-        total_tagihan: 0,
-        jumlah_dp: 0,
-        sisa_tagihan: 0,
-        payments: [],
-        items: o.items.map((i) => ({ ...i, harga_satuan_dipakai: 0, subtotal: 0 }))
-      }));
+    if (!canViewPricingRole(actor.role)) {
+      orders = orders.map((o) => maskOrderPricing(o, actor.role));
     }
     res.json({ orders });
   });
@@ -9118,9 +10096,36 @@ ${text}`,
       console.error("[scheduler] maintenance gagal:", err instanceof Error ? err.message : err);
     }
   };
+  const runDesignArchiveSchedule = async () => {
+    try {
+      const cfg = getDesignArchiveConfig();
+      if (!cfg.enabled || !cfg.server_dir) return;
+      if (!cfg.include_preview && !cfg.include_tiff && !cfg.include_master) return;
+      const now = /* @__PURE__ */ new Date();
+      const today = now.toISOString().slice(0, 10);
+      if (cfg.last_run_at && cfg.last_run_at.slice(0, 10) === today) return;
+      if (now.getHours() < Math.min(23, Math.max(0, Number(cfg.schedule_hour ?? 23)))) return;
+      const stamp = now.toISOString().replace(/[:.]/g, "-").slice(0, 16);
+      const target = path4.join(cfg.server_dir, `arsip-desain-${stamp}.zip`);
+      const result = await writeDesignArchiveZip(target, cfg);
+      pruneDesignArchives(cfg.server_dir, cfg.retention_count || 30);
+      cfg.last_run_at = now.toISOString();
+      cfg.last_file = target;
+      cfg.updated_at = cfg.last_run_at;
+      recordAudit(null, "design_archive_scheduled", "design_archive_config", 1, `Arsip desain terjadwal disimpan ke ${target} (${result.filesCount} file).`);
+      store.persist();
+      console.log(`[scheduler] design archive: ${target} (${result.filesCount} file)`);
+    } catch (err) {
+      console.error("[scheduler] design archive gagal:", err instanceof Error ? err.message : err);
+    }
+  };
   if (process.env.NODE_ENV !== "test") {
     runScheduledMaintenance();
-    const maintenanceTimer = setInterval(runScheduledMaintenance, 60 * 60 * 1e3);
+    void runDesignArchiveSchedule();
+    const maintenanceTimer = setInterval(() => {
+      runScheduledMaintenance();
+      void runDesignArchiveSchedule();
+    }, 60 * 60 * 1e3);
     maintenanceTimer.unref();
   }
   return app;

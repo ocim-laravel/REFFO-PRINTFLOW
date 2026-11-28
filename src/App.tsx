@@ -22,11 +22,14 @@ import { apiFetch, getApiToken, setApiToken, setUnauthorizedHandler } from './li
 import { ROLE_LABEL } from './lib/format';
 import { LoginView } from './components/LoginView';
 import { AppShell, getDefaultNavForRole, type NavKey } from './components/AppShell';
+import { UiSettingsProvider } from './components/shared/UiSettingsContext';
+import { FeedbackDialog, type FeedbackType } from './components/shared/FeedbackDialog';
 import {
   AdminOrdersView,
   type OrderCounts,
   type OrderTab,
 } from './components/admin/AdminOrdersView';
+import { AdminDashboardView } from './components/admin/AdminDashboardView';
 import { DesignReviewView } from './components/admin/DesignReviewView';
 import { OrderCreateModal } from './components/admin/OrderCreateModal';
 import { OrderSummaryModal } from './components/admin/OrderSummaryModal';
@@ -130,13 +133,18 @@ function AppContent() {
 
   const [createOrderOpen, setCreateOrderOpen] = useState(false);
   const [inspectedOrder, setInspectedOrder] = useState<Order | null>(null);
-  const [flash, setFlash] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [flash, setFlash] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: FeedbackType; message: string; title?: string } | null>(null);
   const [serverBadges, setServerBadges] = useState<Partial<Record<NavKey, number>>>({});
   const [shiftAktif, setShiftAktif] = useState(false);
   const handledDeepLinkRef = useRef(false);
 
-  const notify = useCallback((type: 'success' | 'error', message: string) => {
-    setFlash({ type, message });
+  const notify = useCallback((type: 'success' | 'error' | 'info', message: string) => {
+    if (type === 'info') {
+      setFlash({ type, message });
+      return;
+    }
+    setFeedback({ type, message });
   }, []);
 
   useEffect(() => {
@@ -389,6 +397,7 @@ function AppContent() {
 
   const pageMeta = useMemo(() => {
     const titles: Record<NavKey, string> = {
+      admin_dashboard: 'Dashboard Admin',
       admin_orders: 'Daftar Nota & Order',
       admin_reviews: 'Review Desain (ACC / Revisi)',
       admin_shift: 'Shift & Tutup Kasir Harian',
@@ -477,6 +486,7 @@ function AppContent() {
     );
 
   return (
+    <UiSettingsProvider settings={bootstrap?.ui_settings}>
     <AppShell
       user={activeUser}
       accounts={accounts}
@@ -493,6 +503,14 @@ function AppContent() {
       shiftAktif={shiftAktif || Boolean(bootstrap?.shifts?.some((s) => s.status === 'buka'))}
       demoSwitchEnabled={demoSwitchEnabled}
     >
+      {activeNav === 'admin_dashboard' && activeUser.role === 'admin' && (
+        <AdminDashboardView
+          onSelectNav={setActiveNav}
+          onGoOrders={(tab) => { setOrderTab(tab); setActiveNav('admin_orders'); }}
+          onNotify={notify}
+        />
+      )}
+
       {(activeNav === 'admin_orders' || activeNav === 'owner_rekap') && (
         <AdminOrdersView
           orders={orders}
@@ -680,6 +698,7 @@ function AppContent() {
           supplies={bootstrap?.supplies ?? []}
           instansis={bootstrap?.instansis ?? []}
           taxSettings={bootstrap?.tax_settings}
+          uiSettings={bootstrap?.ui_settings}
           onRefreshBootstrap={loadBootstrap}
           onNotify={notify}
         />
@@ -714,7 +733,15 @@ function AppContent() {
         }}
         onNotify={notify}
       />
+      <FeedbackDialog
+        open={Boolean(feedback)}
+        type={feedback?.type ?? 'info'}
+        title={feedback?.title}
+        message={feedback?.message ?? ''}
+        onClose={() => setFeedback(null)}
+      />
     </AppShell>
+    </UiSettingsProvider>
   );
 }
 

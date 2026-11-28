@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, RotateCcw, Image as ImageIcon } from 'lucide-react';
+import { CheckCircle2, RotateCcw, Image as ImageIcon, MessageSquare, Link2 } from 'lucide-react';
 import type { Order } from '../../types';
 import { formatDimensiItem, formatTanggal, statusBadgeStyle, STATUS_PRODUKSI_LABEL } from '../../lib/format';
 import { apiFetch } from '../../lib/api';
@@ -7,7 +7,7 @@ import { apiFetch } from '../../lib/api';
 interface DesignReviewViewProps {
   orders: Order[];
   onRefresh: () => Promise<void>;
-  onNotify: (type: 'success' | 'error', message: string) => void;
+  onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 export const DesignReviewView: React.FC<DesignReviewViewProps> = ({
@@ -23,19 +23,41 @@ export const DesignReviewView: React.FC<DesignReviewViewProps> = ({
     o.items.some((i) => i.status_produksi === 'menunggu_acc' || i.status_produksi === 'revisi'),
   );
 
-  const handleApprove = async (order: Order) => {
+  const handleApprove = async (order: Order, sumber: 'admin' | 'whatsapp_manual' = 'admin') => {
     setBusyId(order.id);
     try {
-      await apiFetch(`/api/admin/design-reviews/${order.id}/approve`, { method: 'POST' });
+      await apiFetch(`/api/admin/design-reviews/${order.id}/approve`, { method: 'POST', body: JSON.stringify({ sumber }) });
       await onRefresh();
-      onNotify(
-        'success',
-        `Preview desain nota ${order.no_nota} disetujui. Desainer kini dapat mengunggah TIFF dan Master Desain.`,
-      );
+      onNotify('success', sumber === 'whatsapp_manual'
+        ? `ACC manual (sumber WhatsApp) untuk nota ${order.no_nota} berhasil dicatat.`
+        : `Preview desain nota ${order.no_nota} disetujui. Desainer kini dapat mengunggah TIFF dan Master Desain.`);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Gagal menyetujui desain.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleRemindAcc = async (order: Order) => {
+    setBusyId(order.id);
+    try {
+      await apiFetch(`/api/admin/design-reviews/${order.id}/remind-acc`, { method: 'POST' });
+      onNotify('success', `Pengingat WA ACC untuk nota ${order.no_nota} dikirim/diantrekan.`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal mengirim pengingat WA.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCopyAccLink = async (order: Order) => {
+    const token = order.approval_token;
+    const link = token ? `${window.location.origin}/acc/${token}` : `${window.location.origin}/?nota=${order.no_nota}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      onNotify('success', 'Link Self-ACC disalin.');
+    } catch {
+      onNotify('error', 'Gagal menyalin link Self-ACC.');
     }
   };
 
@@ -123,6 +145,12 @@ export const DesignReviewView: React.FC<DesignReviewViewProps> = ({
                   </span>
                 </div>
 
+                <div className="text-xs text-slate-600 bg-blue-50/60 rounded-lg border border-blue-100 px-3 py-2">
+                  <span className="font-semibold text-slate-800">Status Self-ACC:</span>{' '}
+                  {order.approval_status === 'disetujui' ? 'Disetujui pelanggan' : order.approval_status === 'revisi' ? 'Revisi diminta pelanggan' : 'Menunggu ACC pelanggan'}
+                  {order.approval_token ? ' · Link ACC tersedia' : ' · Link ACC belum ada'}
+                </div>
+
                 {order.catatan_desain && (
                   <p className="text-xs text-slate-700 bg-slate-50 rounded-lg border border-slate-200 p-3">
                     <span className="font-semibold">Briefing Awal:</span> {order.catatan_desain}
@@ -200,22 +228,20 @@ export const DesignReviewView: React.FC<DesignReviewViewProps> = ({
                 <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
                   {isWaitingAcc && (
                     <>
-                      <button
-                        type="button"
-                        onClick={() => setRevisingOrderId(order.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" />
-                        Ajukan Revisi
+                      <button type="button" onClick={() => void handleCopyAccLink(order)} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer">
+                        <Link2 className="h-3.5 w-3.5" /> Salin Link ACC
                       </button>
-                      <button
-                        type="button"
-                        disabled={busyId === order.id}
-                        onClick={() => handleApprove(order)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Setujui Preview (ACC)
+                      <button type="button" disabled={busyId === order.id} onClick={() => void handleRemindAcc(order)} className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer">
+                        <MessageSquare className="h-3.5 w-3.5" /> Ingatkan WA
+                      </button>
+                      <button type="button" disabled={busyId === order.id} onClick={() => void handleApprove(order, 'whatsapp_manual')} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer">
+                        <CheckCircle2 className="h-3.5 w-3.5" /> ACC Manual (WA)
+                      </button>
+                      <button type="button" onClick={() => setRevisingOrderId(order.id)} className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer">
+                        <RotateCcw className="h-3.5 w-3.5" /> Ajukan Revisi
+                      </button>
+                      <button type="button" disabled={busyId === order.id} onClick={() => void handleApprove(order)} className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer">
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Setujui Preview (ACC)
                       </button>
                     </>
                   )}

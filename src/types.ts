@@ -220,7 +220,8 @@ export type WhatsAppEvent =
   | 'preview_siap_acc'
   | 'siap_diambil'
   | 'piutang_jatuh_tempo'
-  | 'pajak_reklame_jatuh_tempo';
+  | 'pajak_reklame_jatuh_tempo'
+  | 'manual_kirim';
 
 export type InsentifRole = 'desainer' | 'operator_cetak' | 'finishing';
 export type InsentifJenis = 'per_item' | 'per_job';
@@ -253,6 +254,28 @@ export interface TaxSettings {
   mode_harga: TaxPriceMode;
   ppn_termasuk_diskon: boolean;
   potong_pph23_otomatis: boolean;
+  updated_at: string | null;
+  updated_by: number | null;
+}
+
+export interface DesignArchiveConfig {
+  id: number;
+  enabled: boolean;
+  server_dir: string;
+  schedule_hour: number;
+  retention_count: number;
+  include_preview: boolean;
+  include_tiff: boolean;
+  include_master: boolean;
+  last_run_at: string | null;
+  last_file: string | null;
+  updated_at: string | null;
+  updated_by: number | null;
+}
+
+export interface UiSettings {
+  id: number;
+  modal_close_on_backdrop: boolean;
   updated_at: string | null;
   updated_by: number | null;
 }
@@ -492,6 +515,7 @@ export interface OrderItem {
   acc_pelanggan_id?: number | null;
   file_preview_acc: string | null;
   file_cetak_tiff: string | null;
+  tiff_downloaded_at?: string | null;
   file_master_arsip: string | null;
   preflight_dpi_ok?: boolean | null;
   preflight_cmyk_ok?: boolean | null;
@@ -635,6 +659,25 @@ export interface AuditLog {
   ip: string | null;
 }
 
+export type CancellationRequestStatus = 'diminta' | 'disetujui' | 'ditolak' | 'dibatalkan';
+export type OrderRequestKind = 'cancel' | 'edit';
+
+export interface CancellationRequest {
+  id: number;
+  kind?: OrderRequestKind;
+  order_id: number;
+  no_nota: string;
+  requested_by: number;
+  requested_by_name: string;
+  reason: string;
+  status: CancellationRequestStatus;
+  reviewed_by: number | null;
+  reviewed_by_name: string | null;
+  review_note: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
 export interface BootstrapPayload {
   user: User;
   products: Product[];
@@ -650,4 +693,5 @@ export interface BootstrapPayload {
   demo_switch_enabled?: boolean;
   shifts?: Shift[];
   tax_settings?: TaxSettings;
+  ui_settings?: UiSettings;
 }

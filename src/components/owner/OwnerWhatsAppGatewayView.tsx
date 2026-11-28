@@ -32,6 +32,11 @@ export const OwnerWhatsAppGatewayView: React.FC<OwnerWhatsAppGatewayViewProps> =
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [bridgeBaseUrl, setBridgeBaseUrl] = useState('http://127.0.0.1:3101');
+  const [bridgeStatus, setBridgeStatus] = useState<string>('unknown');
+  const [bridgePhone, setBridgePhone] = useState<string | null>(null);
+  const [qrAvailable, setQrAvailable] = useState(false);
+  const [qrTick, setQrTick] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -52,6 +57,46 @@ export const OwnerWhatsAppGatewayView: React.FC<OwnerWhatsAppGatewayViewProps> =
   useEffect(() => {
     load();
   }, [load]);
+
+  // Derive bridge base URL from webhook URL (remove /send).
+  useEffect(() => {
+    const raw = (webhookUrl || 'http://127.0.0.1:3101/send').trim();
+    let base = 'http://127.0.0.1:3101';
+    try {
+      const u = new URL(raw);
+      base = `${u.protocol}//${u.host}`;
+    } catch {
+      // keep default
+    }
+    setBridgeBaseUrl(base);
+  }, [webhookUrl]);
+
+  // Poll bridge health to show QR/status.
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(`${bridgeBaseUrl}/health`);
+        if (!res.ok) throw new Error('bridge not ok');
+        const j = await res.json();
+        if (cancelled) return;
+        setBridgeStatus(j.whatsapp ?? 'unknown');
+        setBridgePhone(j.phone ?? null);
+        setQrAvailable(Boolean(j.qrAvailable));
+      } catch {
+        if (cancelled) return;
+        setBridgeStatus('offline');
+        setBridgePhone(null);
+        setQrAvailable(false);
+      }
+    };
+    poll();
+    const id = window.setInterval(poll, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [bridgeBaseUrl]);
 
   const validUrl = (value: string, label: string): boolean => {
     if (!value.trim()) return true;
@@ -275,9 +320,59 @@ export const OwnerWhatsAppGatewayView: React.FC<OwnerWhatsAppGatewayViewProps> =
           <div className="rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-600 space-y-2">
             <h3 className="font-semibold text-slate-900 text-sm">Panduan Bridge Lokal</h3>
             <p>1. Jalankan <code className="rounded bg-slate-100 px-1">npm run wa:bridge</code> di terminal terpisah.</p>
-            <p>2. Pindai QR sekali di <code className="rounded bg-slate-100 px-1">http://127.0.0.1:3101/qr</code>.</p>
-            <p>3. Pastikan status di <code className="rounded bg-slate-100 px-1">/health</code> = <strong>connected</strong>.</p>
+            <p>2. Pindai QR sekali di bawah (atau di <code className="rounded bg-slate-100 px-1">/qr</code>).</p>
+            <p>3. Pastikan status = <strong>connected</strong>.</p>
             <p>4. Simpan URL bridge di atas, lalu uji kirim.</p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="h-4 w-4 text-blue-700" />
+                <h3 className="font-semibold text-slate-900 text-sm">Koneksi WhatsApp (QR)</h3>
+              </div>
+              <span
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                  bridgeStatus === 'connected'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : bridgeStatus === 'offline'
+                    ? 'border-rose-200 bg-rose-50 text-rose-700'
+                    : 'border-amber-200 bg-amber-50 text-amber-700'
+                }`}
+              >
+                {bridgeStatus === 'connected'
+                  ? `Terhubung${bridgePhone ? ` (${bridgePhone})` : ''}`
+                  : bridgeStatus === 'offline'
+                  ? 'Bridge offline'
+                  : bridgeStatus}
+              </span>
+            </div>
+
+            {bridgeStatus === 'connected' ? (
+              <p className="text-xs text-emerald-700">WhatsApp sudah terhubung. Tidak perlu scan ulang.</p>
+            ) : bridgeStatus === 'offline' ? (
+              <p className="text-xs text-rose-700">
+                Bridge tidak berjalan. Jalankan <code className="rounded bg-slate-100 px-1">npm run wa:bridge</code> di terminal, lalu segarkan.
+              </p>
+            ) : qrAvailable ? (
+              <div className="flex flex-col items-center gap-2">
+                <img
+                  src={`${bridgeBaseUrl}/qr?t=${qrTick}`}
+                  alt="QR WhatsApp"
+                  className="h-56 w-56 rounded-lg border border-slate-200 bg-white p-2"
+                />
+                <button
+                  type="button"
+                  onClick={() => setQrTick((v) => v + 1)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> Segarkan QR
+                </button>
+                <p className="text-[11px] text-slate-500">Pindai QR ini dengan WhatsApp di HP Anda.</p>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Menunggu QR... (jika sudah terhubung, tidak ada QR).</p>
+            )}
           </div>
         </div>
       </div>
