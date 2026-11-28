@@ -41,6 +41,7 @@ interface OperatorViewProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
+  pageTitle?: string;
 }
 
 interface BatchNestingResult {

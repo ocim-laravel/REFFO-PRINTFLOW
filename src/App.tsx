@@ -404,6 +404,7 @@ function AppContent() {
       admin_whatsapp: 'Setting WhatsApp Gateway (Admin)',
       desainer_queue: 'Antrean Desain',
       operator_queue: 'Antrean Cetak Mesin',
+      operator_data_kerja: 'Data Kerja',
       finishing_queue: 'Antrean Finishing',
       advertising_spk: 'SPK Lapangan Advertising',
       serah_terima: 'Serah Terima Barang',
@@ -569,6 +570,25 @@ function AppContent() {
           loading={loadingView}
           onRefresh={loadActiveData}
           onNotify={notify}
+          pageTitle="Antrean Cetak Mesin"
+        />
+      )}
+
+      {activeNav === 'operator_data_kerja' && (
+        <OperatorView
+          items={operatorQueue}
+          rolls={bootstrap?.rolls ?? []}
+          offcuts={bootstrap?.offcuts ?? []}
+          machines={bootstrap?.machines ?? []}
+          supplies={bootstrap?.supplies ?? []}
+          batches={operatorBatches}
+          cattoffs={bootstrap?.cattoffs ?? []}
+          tintaWarna={bootstrap?.tinta_warna ?? []}
+          grup={operatorGrup}
+          loading={loadingView}
+          onRefresh={loadActiveData}
+          onNotify={notify}
+          pageTitle="Data Kerja"
         />
       )}
 

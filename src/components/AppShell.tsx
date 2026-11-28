@@ -22,6 +22,7 @@ import {
   Activity,
   ShoppingCart,
   MessageSquare,
+  List,
 } from 'lucide-react';
 import type { User, UserRole } from '../types';
 import { ROLE_LABEL } from '../lib/format';
@@ -34,6 +35,7 @@ export type NavKey =
   | 'admin_whatsapp'
   | 'desainer_queue'
   | 'operator_queue'
+  | 'operator_data_kerja'
   | 'finishing_queue'
   | 'advertising_spk'
   | 'serah_terima'
@@ -139,6 +141,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       case 'operator_cetak':
         return [
           { key: 'operator_queue', label: 'Antrean Cetak', icon: <Printer className="h-4 w-4" />, badge: badges.operator_queue },
+          { key: 'operator_data_kerja', label: 'Data Kerja', icon: <List className="h-4 w-4" />, badge: badges.operator_queue },
           { key: 'serah_terima', label: 'Serah Terima Barang', icon: <PackageCheck className="h-4 w-4" /> },
           { key: 'riwayat', label: 'Riwayat Selesai', icon: <History className="h-4 w-4" /> },
         ];
